@@ -1,4 +1,4 @@
-// MittiGrid v0.4.0 — coordinator
+// MittiGrid v0.8 — coordinator
 // Zero dependencies, node built-ins only. Node >= 20.
 //
 // v0.1 routes (unchanged):
@@ -55,20 +55,81 @@
 // alternative; the poll channel needed no new endpoint and reuses heartbeats.)
 
 import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { MODEL_LAYERS, DIM, validInput } from './model.js';
 import { batteryLow, normalizeBattery } from './lib/battery.js';
 import { selectWorkers, buildLlamaCommand, tensorSplitShares } from './lib/llama-command.js';
 import { chatConfig, chatResultFromUpstream, validChatMessages, DEFAULT_CHAT_MODEL } from './lib/llama-chat.js';
+import { TOKEN_HEADER, authError, newSecret, tokenFromHeaders } from './lib/auth.js';
+import { packState, unpackState } from './lib/persist.js';
+import { startBeacon, DISCOVERY_PORT } from './lib/discovery.js';
 
 const PORT = Number(process.env.PORT) || 7400;
 const OFFLINE_MS = 15000; // agent is dimmed/offline when lastSeen is older than this
 const HOP_TIMEOUT_MS = 2000; // hard cap on one shard hop (coordinator -> agent)
 const SWEEP_MS = 3000; // periodic rebalance: drops agents that went offline
 
+// ---- v0.7: grid secret -----------------------------------------------------
+// One shared secret protects every route that changes the grid or spends
+// compute (join, poll, result, job, model/infer, model/next, chat send).
+// The secret comes from, in order: the MITTI_TOKEN env var, the
+// state/grid-secret file, or it is freshly generated and saved to that file
+// — in which case it is printed once so the owner can hand it to devices.
+// The dashboard and read-only status pages stay open on your LAN: they show
+// the same information either way.
+const STATE_DIR = process.env.MITTI_STATE_DIR || fileURLToPath(new URL('./state/', import.meta.url));
+const SECRET_PATH = path.join(STATE_DIR, 'grid-secret');
+
+function loadOrCreateSecret() {
+  const fromEnv = String(process.env.MITTI_TOKEN || '').trim();
+  if (fromEnv) return { secret: fromEnv, source: 'MITTI_TOKEN env' };
+  try {
+    const saved = fs.readFileSync(SECRET_PATH, 'utf8').trim();
+    if (saved) return { secret: saved, source: 'state/grid-secret' };
+  } catch { /* first boot: generate below */ }
+  const secret = newSecret();
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  fs.writeFileSync(SECRET_PATH, secret + '\n', { mode: 0o600 });
+  return { secret, source: 'new — saved to state/grid-secret' };
+}
+const { secret: GRID_SECRET, source: SECRET_SOURCE } = loadOrCreateSecret();
+
+// ---- v0.8: state that survives a restart -----------------------------------
+// Devices seen, job history, the shard map and the last llama command are
+// packed to state/coordinator-state.json a couple of seconds after anything
+// changes (node:fs only — no database). The write is tmp+rename, so a crash
+// mid-save can never leave a torn file. The grid secret already survives in
+// its own file above.
+const STATE_FILE = path.join(STATE_DIR, 'coordinator-state.json');
+let stateDirty = false;
+const markDirty = () => { stateDirty = true; };
+
+function saveState() {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    const data = packState({
+      agents: [...agents.entries()],
+      jobs: jobs.slice(-200), // a long history is heavy; the last 200 are the useful ones
+      shards: [...shards.entries()],
+      lastLlamaCommand,
+    });
+    fs.writeFileSync(STATE_FILE + '.tmp', data);
+    fs.renameSync(STATE_FILE + '.tmp', STATE_FILE);
+    stateDirty = false;
+  } catch (e) {
+    console.log(`[state] could not save (${(e && e.message) || e}) — will retry; the grid keeps running`);
+  }
+}
+
 // id -> { info:{platform,cpus,totalMem}, lastSeen, busy, jobsDone,
 //         shardCapable, shardUrl, shardAcked,
 //         v0.3: battery:{level,charging,mocked,low}|null, standby, ramGB,
-//         rpc:{host,port}|null }
+//         rpc:{host,port}|null,
+//         v0.6: resources:{cpuCores,gpu:{vendor,name,vramGB}|null,diskFreeGB,
+//         networkMbps}|null }
 const agents = new Map();
 // { id, batch, type, payload, status:'queued'|'running'|'done', agent, result, error, ms }
 const jobs = [];
@@ -115,6 +176,14 @@ function sendJSON(res, obj, code = 200) {
   const body = JSON.stringify(obj);
   res.writeHead(code, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
   res.end(body);
+}
+
+// v0.7: true -> the request was answered with a 401 and the route must stop.
+function requireAuth(req, res) {
+  const err = authError(tokenFromHeaders(req.headers), GRID_SECRET);
+  if (!err) return false;
+  sendJSON(res, { ok: false, error: err }, 401);
+  return true;
 }
 
 function esc(s) {
@@ -226,6 +295,7 @@ function rebalance(reason) {
   if (cur === sig) return;
   shards.clear();
   for (const [id, r] of next) shards.set(id, r);
+  markDirty(); // v0.8: the shard map changed — save it
   console.log(
     `[shards] ${reason}: ` +
       (ids.length
@@ -251,6 +321,7 @@ function failover(fromId) {
   shards.set(toId, [Math.min(s, ts), Math.max(e, te)]);
   shards.delete(fromId);
   evicted.set(fromId, now() + OFFLINE_MS + 1000);
+  markDirty(); // v0.8: the shard map changed — save it
   console.log(`[shards] shard ${s}-${e} moved ${fromId} -> ${toId} (unreachable)`);
   return toId;
 }
@@ -339,7 +410,37 @@ function rememberLlamaCommand(model, command, workers) {
     workers, // the eligible pool as generated — deviceSplit reports THIS
     at: now(),
   };
+  markDirty(); // v0.8: the last command survives a restart
 }
+
+// ---- v0.8: restore what survived the last run ------------------------------
+(function restoreState() {
+  let saved = null;
+  try {
+    saved = unpackState(fs.readFileSync(STATE_FILE, 'utf8'));
+  } catch { /* first boot, or the file is unreadable — start clean */ }
+  if (!saved) return;
+  for (const [id, rec] of saved.agents) agents.set(id, { ...rec, busy: false });
+  // Jobs that were mid-flight when the coordinator died are honest work
+  // again: they go back to the queue so some live device finishes them.
+  for (const j of saved.jobs) {
+    jobs.push(j.status === 'running' ? { ...j, status: 'queued', agent: null } : j);
+  }
+  for (const [id, range] of saved.shards) shards.set(id, range);
+  if (saved.lastLlamaCommand) lastLlamaCommand = saved.lastLlamaCommand;
+  // id counters continue past everything loaded — restored ids never collide
+  for (const j of jobs) {
+    const jn = Number(String(j.id).replace(/^[a-z]+/, ''));
+    if (Number.isInteger(jn) && jn > jobSeq) jobSeq = jn;
+    const bn = Number(String(j.batch).replace(/^b/, ''));
+    if (Number.isInteger(bn) && bn > batchSeq) batchSeq = bn;
+  }
+  console.log(
+    `[state] restored: ${agents.size} device(s), ${jobs.length} job(s), ` +
+      `${shards.size} shard assignment(s), last llama command ${lastLlamaCommand ? 'yes' : 'no'} — ` +
+      'devices flip back online on their next heartbeat'
+  );
+})();
 
 function llamaCandidates() {
   const out = [];
@@ -388,7 +489,7 @@ async function callShard(entry, input) {
   try {
     const res = await fetch(entry.url + '/shard/run', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', [TOKEN_HEADER]: GRID_SECRET },
       body: JSON.stringify({ input, startLayer: entry.start, endLayer: entry.end }),
       signal: AbortSignal.timeout(HOP_TIMEOUT_MS),
     });
@@ -464,13 +565,23 @@ function statusPayload() {
     standby: a.standby === true,
     ramGB: a.ramGB ?? null,
     rpc: a.rpc || null,
+    resources: a.resources || null,
   }));
   const stats = {
     online: agentList.filter((a) => a.online).length,
     queued: jobs.filter((j) => j.status === 'queued').length,
     done: jobs.filter((j) => j.status === 'done').length,
   };
-  return { agents: agentList, jobs: jobs.map(publicJob), stats, model: modelStatus() };
+  return {
+    agents: agentList,
+    jobs: jobs.map(publicJob),
+    stats,
+    model: modelStatus(),
+    // v0.8: the last generated llama-server command survives restarts too
+    lastLlamaCommand: lastLlamaCommand
+      ? { model: lastLlamaCommand.model, command: lastLlamaCommand.command, at: lastLlamaCommand.at }
+      : null,
+  };
 }
 
 function dashboardHTML() {
@@ -483,17 +594,26 @@ function dashboardHTML() {
     const mem = a.info && a.info.totalMem ? (a.info.totalMem / 1073741824).toFixed(1) : '?';
     const cpus = a.info && a.info.cpus != null ? a.info.cpus : '?';
     const plat = a.info && a.info.platform ? a.info.platform : '?';
+    const res = a.resources || {};
+    const gpuName = res.gpu ? esc(res.gpu.name) : '—';
+    const gpuVram = res.gpu && res.gpu.vramGB != null ? res.gpu.vramGB : '—';
+    const diskFree = res.diskFreeGB != null ? res.diskFreeGB : '—';
+    const netMbps = res.networkMbps != null ? res.networkMbps.toFixed(0) : '—';
     const seen = a.online ? '<span class="dot"></span>online' : `${a.lastSeenAgo}s ago`;
     return `      <tr${a.online ? '' : ' class="dim"'}>
         <td>${esc(a.id)}</td>
         <td>${esc(plat)}</td>
         <td class="num">${esc(cpus)}</td>
         <td class="num">${esc(mem)}</td>
+        <td class="num">${gpuName}</td>
+        <td class="num">${gpuVram}</td>
+        <td class="num">${diskFree}</td>
+        <td class="num">${netMbps}</td>
         <td>${a.busy ? '<span class="run">busy</span>' : '<span class="mut">idle</span>'}</td>
         <td class="num">${a.jobsDone}</td>
         <td class="num">${seen}</td>
       </tr>`;
-  }).join('\n') || '      <tr><td colspan="7" class="dim">no agents yet — run: node agent.js</td></tr>';
+  }).join('\n') || '      <tr><td colspan="11" class="dim">no agents yet — run: node agent.js</td></tr>';
 
   const shardRows = model.shards.map((s) => `      <tr>
         <td>${esc(s.agent)}</td>
@@ -552,39 +672,63 @@ function dashboardHTML() {
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
-  body { background:#0a0a0a; color:#fafafa; margin:32px auto; max-width:900px; padding:0 16px;
+  body { background:#0a0a0a radial-gradient(1200px 600px at 15% -10%, #1a1a1a, #0a0a0a 55%) no-repeat fixed; color:#fafafa; margin:0; padding:0; min-height:100vh;
          font:14px/1.5 -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
-  h1 { font-size:22px; font-weight:600; letter-spacing:-0.01em; margin:0; }
-  h1 span { color:#a3a3a3; font-weight:normal; font-size:13px; letter-spacing:0; margin-left:8px; }
-  .stats { color:#a3a3a3; margin:6px 0 8px; }
+  .glass {
+    position:relative;
+    margin:32px auto; max-width:900px; padding:0 16px;
+    background:rgba(255,255,255,0.04);
+    backdrop-filter: blur(16px) saturate(1.2);
+    -webkit-backdrop-filter: blur(16px) saturate(1.2);
+    border:1px solid rgba(255,255,255,0.10);
+    border-radius:16px;
+    box-shadow: 0 24px 48px -12px rgba(0,0,0,0.55);
+  }
+  .glass::before {
+    content:"";
+    position:absolute; inset:0;
+    border-radius:16px;
+    padding:1px;
+    background:linear-gradient(135deg, rgba(255,255,255,0.18), rgba(255,255,255,0.0));
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: destination-out;
+    mask-composite: exclude;
+    pointer-events:none;
+  }
+  h1 { font-size:24px; font-weight:700; letter-spacing:-0.02em; margin:24px 0 6px; padding-top:12px; }
+  h1 span { color:#a3a3a3; font-weight:400; font-size:13px; letter-spacing:0; margin-left:10px; }
+  .stats { color:#a3a3a3; margin:6px 0 14px; }
   .stats b { color:#fafafa; font-weight:600; }
-  h2 { color:#a3a3a3; font-size:11px; font-weight:600; letter-spacing:.08em; margin:26px 0 8px; text-transform:uppercase; }
-  table { border-collapse:collapse; width:100%; }
-  th, td { text-align:left; padding:7px 10px; border-bottom:1px solid rgba(255,255,255,0.12); white-space:nowrap; }
-  th { color:#a3a3a3; font-size:11px; font-weight:600; letter-spacing:.08em; text-transform:uppercase; }
-  tbody tr:hover { background:rgba(255,255,255,0.04); }
+  h2 { color:#a3a3a3; font-size:11px; font-weight:700; letter-spacing:.12em; margin:24px 0 10px; text-transform:uppercase; }
+  table { border-collapse:separate; border-spacing:0; width:100%; }
+  th, td { text-align:left; padding:10px 12px; border-bottom:1px solid rgba(255,255,255,0.08); white-space:nowrap; }
+  th { color:#a3a3a3; font-size:11px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; }
+  tbody tr { transition:background .15s; }
+  tbody tr:hover { background:rgba(255,255,255,0.05); }
   td.num, th.num { text-align:right; }
-  .dim { opacity:.4; }
+  .dim { opacity:.5; }
   .mut { color:#a3a3a3; }
-  .dot { background:#fafafa; border-radius:50%; display:inline-block; height:8px; margin-right:6px; vertical-align:-1px; width:8px; }
+  .dot { background:#fafafa; border-radius:50%; display:inline-block; height:8px; margin-right:8px; vertical-align:-1px; width:8px; box-shadow:0 0 8px #fafafa; }
   .ok, .run, .err { color:#fafafa; }
   .run, .err { font-weight:600; }
-  .chip { border:1px solid rgba(255,255,255,0.3); border-radius:3px; font-size:11px; padding:0 6px; white-space:nowrap; }
+  .chip { border:1px solid rgba(255,255,255,0.2); border-radius:6px; font-size:11px; padding:2px 8px; white-space:nowrap; background:rgba(255,255,255,0.05); }
   .chip.warn { font-weight:700; }
-  .cmd { background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.14); font:12px/1.6 ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
-         margin:10px 0 4px; overflow-x:auto; padding:10px 12px; white-space:pre-wrap; word-break:break-all; }
-  #pulse { background:#0a0a0a; border:1px solid rgba(255,255,255,0.12); display:block; height:auto; max-width:100%; width:100%; }
-  footer { border-top:1px solid rgba(255,255,255,0.12); color:#a3a3a3; font-size:12px; margin-top:32px; padding-top:12px; }
-  footer div + div { margin-top:4px; }
-  a { color:#fafafa; }
+  .cmd { background:rgba(0,0,0,0.45); border:1px solid rgba(255,255,255,0.12); font:12px/1.7 ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+         margin:10px 0 4px; overflow-x:auto; padding:12px 14px; border-radius:10px; white-space:pre-wrap; word-break:break-all; box-shadow:0 4px 16px rgba(0,0,0,0.35); }
+  #pulse { background:rgba(0,0,0,0.35); border:1px solid rgba(255,255,255,0.10); border-radius:10px; display:block; height:auto; max-width:100%; width:100%; box-shadow:inset 0 0 24px rgba(0,0,0,0.5); }
+  footer { border-top:1px solid rgba(255,255,255,0.08); color:#a3a3a3; font-size:12px; margin:32px 0 40px; padding:16px 0; border-radius:0 0 16px 16px; }
+  footer div + div { margin-top:6px; }
+  a { color:#fafafa; text-decoration:none; }
+  a:hover { opacity:.8; }
 </style>
 </head>
 <body>
-  <h1>MittiGrid <span>v0.4 &middot; every device you own, one brain</span></h1>
-  <p class="stats">agents online <b>${st.stats.online}</b> &middot; queued <b>${st.stats.queued}</b> &middot; done <b>${st.stats.done}</b> &middot; <a href="/chat">grid chat</a></p>
+<div class="glass">
+  <h1>MittiGrid <span>v0.8 &middot; every device you own, one brain</span></h1>
+  <p class="stats">agents online <b>${st.stats.online}</b> &middot; queued <b>${st.stats.queued}</b> &middot; done <b>${st.stats.done}</b> &middot; grid secret <b>on</b> &middot; <a href="/chat">grid chat</a></p>
   <h2>agents</h2>
   <table>
-    <thead><tr><th>name</th><th>platform</th><th class="num">cpus</th><th class="num">ram gb</th><th>busy</th><th class="num">done</th><th class="num">last seen</th></tr></thead>
+    <thead><tr><th>name</th><th>platform</th><th class="num">cpus</th><th class="num">ram gb</th><th class="num">gpu</th><th class="num">vram gb</th><th class="num">disk gb</th><th class="num">net mbps</th><th>busy</th><th class="num">done</th><th class="num">last seen</th></tr></thead>
     <tbody>
 ${agentRows}
     </tbody>
@@ -717,9 +861,10 @@ ${jobRows}
     </tbody>
   </table>
   <footer>
-    <div>MittiGrid v0.4.0 &middot; coordinator :${PORT} &middot; <a href="/chat">/chat</a> &middot; refreshes every 3s</div>
+    <div>MittiGrid v0.8.0 &middot; coordinator :${PORT} &middot; <a href="/chat">/chat</a> &middot; refreshes every 3s</div>
     <div>MittiGrid &middot; free &amp; open source &middot; pool every device you own</div>
   </footer>
+</div>
 </body>
 </html>`;
 }
@@ -739,37 +884,50 @@ function chatHTML() {
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
-  body { background:#0a0a0a; color:#fafafa; margin:32px auto; max-width:900px; padding:0 16px;
+  body { background:#0a0a0a radial-gradient(1200px 600px at 15% -10%, #1a1a1a, #0a0a0a 55%) no-repeat fixed; color:#fafafa; margin:0; padding:0; min-height:100vh;
          font:14px/1.5 -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
-  h1 { font-size:22px; font-weight:600; letter-spacing:-0.01em; margin:0; }
-  h1 span { color:#a3a3a3; font-weight:normal; font-size:13px; letter-spacing:0; margin-left:8px; }
-  a { color:#fafafa; }
-  .stats { color:#a3a3a3; margin:6px 0 8px; }
+  .glass { position:relative; margin:32px auto; max-width:900px; padding:0 16px;
+    background:rgba(255,255,255,0.04); backdrop-filter: blur(16px) saturate(1.2); -webkit-backdrop-filter: blur(16px) saturate(1.2);
+    border:1px solid rgba(255,255,255,0.10); border-radius:16px; box-shadow: 0 24px 48px -12px rgba(0,0,0,0.55); }
+  .glass::before { content:""; position:absolute; inset:0; border-radius:16px; padding:1px;
+    background:linear-gradient(135deg, rgba(255,255,255,0.18), rgba(255,255,255,0.0));
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: destination-out; mask-composite: exclude; pointer-events:none; }
+  h1 { font-size:24px; font-weight:700; letter-spacing:-0.02em; margin:24px 0 6px; padding-top:12px; }
+  h1 span { color:#a3a3a3; font-weight:400; font-size:13px; letter-spacing:0; margin-left:10px; }
+  a { color:#fafafa; text-decoration:none; }
+  a:hover { opacity:.8; }
+  .stats { color:#a3a3a3; margin:6px 0 14px; }
   .stats b { color:#fafafa; font-weight:600; }
-  h2 { color:#a3a3a3; font-size:11px; font-weight:600; letter-spacing:.08em; margin:26px 0 8px; text-transform:uppercase; }
-  table { border-collapse:collapse; width:100%; }
-  th, td { text-align:left; padding:7px 10px; border-bottom:1px solid rgba(255,255,255,0.12); white-space:nowrap; }
-  th { color:#a3a3a3; font-size:11px; font-weight:600; letter-spacing:.08em; text-transform:uppercase; }
+  h2 { color:#a3a3a3; font-size:11px; font-weight:700; letter-spacing:.12em; margin:24px 0 10px; text-transform:uppercase; }
+  table { border-collapse:separate; border-spacing:0; width:100%; }
+  th, td { text-align:left; padding:10px 12px; border-bottom:1px solid rgba(255,255,255,0.08); white-space:nowrap; }
+  th { color:#a3a3a3; font-size:11px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; }
   td.num, th.num { text-align:right; }
-  .dim { opacity:.4; } .mut { color:#a3a3a3; }
-  .notice { border:1px solid rgba(255,255,255,0.18); margin:10px 0; padding:12px 14px; }
-  .cmd { background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.14); font:12px/1.6 ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
-         margin:10px 0 4px; overflow-x:auto; padding:10px 12px; white-space:pre-wrap; word-break:break-all; }
-  .msg { border-left:2px solid rgba(255,255,255,0.22); margin:14px 0; padding:2px 0 2px 14px; }
-  .msg.user { border-left-color:rgba(255,255,255,0.6); }
-  .msg .who { color:#a3a3a3; font-size:11px; font-weight:600; letter-spacing:.08em; text-transform:uppercase; }
+  .dim { opacity:.5; } .mut { color:#a3a3a3; }
+  .notice { background:rgba(255,255,255,0.04); border:1px solid rgba(255,255,255,0.14); border-radius:12px; margin:10px 0; padding:14px 16px; }
+  .cmd { background:rgba(0,0,0,0.45); border:1px solid rgba(255,255,255,0.12); font:12px/1.7 ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+         margin:10px 0 4px; overflow-x:auto; padding:12px 14px; border-radius:10px; white-space:pre-wrap; word-break:break-all; box-shadow:0 4px 16px rgba(0,0,0,0.35); }
+  .msg { background:rgba(255,255,255,0.04); border:1px solid rgba(255,255,255,0.10); border-radius:12px; margin:14px 0; padding:12px 16px; }
+  .msg.user { background:rgba(255,255,255,0.09); border-color:rgba(255,255,255,0.20); }
+  .msg .who { color:#a3a3a3; font-size:11px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; }
   .msg p { margin:4px 0; white-space:pre-wrap; word-wrap:break-word; }
-  #prompt { background:rgba(255,255,255,0.04); border:1px solid rgba(255,255,255,0.14); color:#fafafa; display:block;
-            font-family:inherit; font-size:14px; line-height:1.5; margin:10px 0; min-height:90px; padding:10px 12px; resize:vertical; width:100%; }
-  #prompt:focus { border-color:rgba(255,255,255,0.35); outline:none; }
-  button { background:transparent; border:1px solid rgba(255,255,255,0.3); color:#fafafa; cursor:pointer;
-           font-family:inherit; font-size:11px; font-weight:600; letter-spacing:.08em; padding:8px 18px; text-transform:uppercase; }
-  button:hover { background:rgba(255,255,255,0.08); }
+  #tokeninput { background:rgba(0,0,0,0.35); border:1px solid rgba(255,255,255,0.14); border-radius:8px; color:#fafafa;
+                font-family:inherit; font-size:13px; padding:9px 12px; width:300px; }
+  #tokeninput:focus { border-color:rgba(255,255,255,0.35); outline:none; }
+  #prompt { background:rgba(0,0,0,0.35); border:1px solid rgba(255,255,255,0.14); border-radius:10px; color:#fafafa; display:block;
+            font-family:inherit; font-size:14px; line-height:1.5; margin:10px 0; min-height:90px; padding:12px 14px; resize:vertical; width:100%; }
+  #prompt:focus { border-color:rgba(255,255,255,0.35); outline:none; box-shadow:0 0 0 3px rgba(255,255,255,0.06); }
+  button { background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.24); border-radius:8px; color:#fafafa; cursor:pointer;
+           font-family:inherit; font-size:11px; font-weight:700; letter-spacing:.08em; padding:9px 20px; text-transform:uppercase; transition:background .15s; }
+  button:hover { background:rgba(255,255,255,0.12); }
   button:disabled { cursor:default; opacity:.4; }
-  footer { border-top:1px solid rgba(255,255,255,0.12); color:#a3a3a3; font-size:12px; margin-top:32px; padding-top:12px; }
+  footer { border-top:1px solid rgba(255,255,255,0.08); color:#a3a3a3; font-size:12px; margin:32px 0 40px; padding:16px 0; border-radius:0 0 16px 16px; }
+  footer div + div { margin-top:6px; }
 </style>
 </head>
 <body>
+<div class="glass">
   <h1>MittiGrid <span>grid chat &middot; one real model, real numbers</span></h1>
   <p class="stats"><a href="/">dashboard</a> &middot; every answer reports only <b>measured</b> tokens/sec — read from llama-server's own timings, or a labeled wall-clock fallback. never invented.</p>
 
@@ -793,9 +951,10 @@ function chatHTML() {
   <p class="stats mut">honest expectation: Gemma 3n E2B on this laptop's CPU answers at roughly <b>5-10 tok/s</b> (measured on the dev laptop; 7.3 tok/s through the RPC grid). Phones joined to the pool add memory capacity — longer context, bigger models — not raw speed.</p>
 
   <footer>
-    <div>MittiGrid v0.4.0 &middot; grid chat &middot; <a href="/">dashboard</a></div>
+    <div>MittiGrid v0.8.0 &middot; grid chat &middot; <a href="/">dashboard</a></div>
     <div>MittiGrid &middot; free &amp; open source &middot; pool every device you own</div>
   </footer>
+</div>
   <script>
     (() => {
       const setup = document.getElementById('setup');
@@ -878,6 +1037,31 @@ function chatHTML() {
         splitwrap.hidden = true;
       }
 
+      // v0.7: this grid is protected by a shared secret. The page keeps it
+      // only in this browser (localStorage) and sends it with chat requests.
+      let token = localStorage.getItem('mitti-token') || '';
+      function showTokenBox() {
+        realstats.className = 'stats';
+        realstats.innerHTML = '<b>this grid is protected.</b> paste its grid token — it is printed on the ' +
+          'coordinator machine (state/grid-secret) and is remembered only in this browser.' +
+          '<div style="margin-top:8px"><input id="tokeninput" type="password" placeholder="grid token" autocomplete="off"> ' +
+          '<button id="tokensave">SAVE</button></div>';
+        const input = document.getElementById('tokeninput');
+        document.getElementById('tokensave').addEventListener('click', () => {
+          const v = input.value.trim();
+          if (!v) return;
+          token = v;
+          localStorage.setItem('mitti-token', v);
+          realstats.className = 'stats dim';
+          realstats.textContent = 'token saved — press SEND again to ask the model.';
+          promptEl.focus();
+        });
+        input.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') { e.preventDefault(); document.getElementById('tokensave').click(); }
+        });
+        input.focus();
+      }
+
       function send() {
         if (busy) return;
         const text = promptEl.value.trim();
@@ -890,7 +1074,7 @@ function chatHTML() {
         hint.textContent = 'waiting for the model — the first prompt also loads it into memory, that one is slower';
         fetch('/api/llama/chat', {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: token ? { 'content-type': 'application/json', 'x-mitti-token': token } : { 'content-type': 'application/json' },
           body: JSON.stringify({ messages }),
         }).then((r) => r.json()).then((data) => {
           if (data && data.ok) {
@@ -901,7 +1085,8 @@ function chatHTML() {
           } else {
             messages.pop(); // failed turn: no broken history, give the text back
             promptEl.value = text;
-            renderFail(data);
+            if (data && /grid secret/i.test(String(data.error || ''))) showTokenBox();
+            else renderFail(data);
           }
         }).catch((e) => {
           messages.pop();
@@ -957,6 +1142,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && path === '/join') {
+      if (requireAuth(req, res)) return;
       const body = parseJSON(await readBody(req));
       if (!body || typeof body.id !== 'string' || !body.id) {
         return sendJSON(res, { ok: false, error: 'id required' }, 400);
@@ -999,6 +1185,11 @@ const server = http.createServer(async (req, res) => {
         standby,
         ramGB,
         rpc,
+        // v0.6: real hardware snapshot the agent probed once at boot.
+        // Store it verbatim (nulls allowed) — the dashboard renders it.
+        resources: body.resources && typeof body.resources === 'object' && !Array.isArray(body.resources)
+          ? body.resources
+          : null,
       };
       const desired = shards.get(body.id);
       if (capable && desired && Array.isArray(body.shard) &&
@@ -1006,6 +1197,7 @@ const server = http.createServer(async (req, res) => {
         a.shardAcked = [desired[0], desired[1]];
       }
       agents.set(body.id, a);
+      markDirty(); // v0.8: a device was seen — save it
       // v0.3: a device that just went low-battery gives up its layers right
       // now via the existing failover path (rebalance below keeps it out of
       // future maps). Recovery is automatic: the next charged join clears the
@@ -1019,6 +1211,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && path === '/poll') {
+      if (requireAuth(req, res)) return;
       const id = url.searchParams.get('id');
       if (!id) return sendJSON(res, { job: null });
       let a = agents.get(id);
@@ -1045,6 +1238,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && path === '/result') {
+      if (requireAuth(req, res)) return;
       const body = parseJSON(await readBody(req));
       if (!body || !body.id || !body.jobId) {
         return sendJSON(res, { ok: false, error: 'id and jobId required' }, 400);
@@ -1063,10 +1257,12 @@ const server = http.createServer(async (req, res) => {
         a.busy = false;
         if (body.ok) a.jobsDone++;
       }
+      markDirty(); // v0.8: job finished — save the history
       return sendJSON(res, { ok: true });
     }
 
     if (req.method === 'POST' && path === '/job') {
+      if (requireAuth(req, res)) return;
       const body = parseJSON(await readBody(req));
       if (!body) return sendJSON(res, { ok: false, error: 'invalid json' }, 400);
       const split = splitJob(body);
@@ -1085,12 +1281,14 @@ const server = http.createServer(async (req, res) => {
         });
       }
       console.log(`[job] batch ${split.batch}: ${split.tasks.length} ${body.type} task(s) queued`);
+      markDirty(); // v0.8: new work — save the history
       return sendJSON(res, { ok: true, batch: split.batch, tasks: split.tasks.length });
     }
 
     // ---- v0.2 model routes ----
 
     if (req.method === 'POST' && path === '/model/infer') {
+      if (requireAuth(req, res)) return;
       const body = parseJSON(await readBody(req));
       if (!body || !validInput(body.input)) {
         return sendJSON(res, { ok: false, error: `input must be an array of ${DIM} finite numbers` }, 400);
@@ -1108,6 +1306,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && path === '/model/next') {
+      if (requireAuth(req, res)) return;
       const from = Number(url.searchParams.get('from'));
       if (!Number.isInteger(from) || from < 0) {
         return sendJSON(res, { ok: false, error: 'from (layer index) required' }, 400);
@@ -1167,6 +1366,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && path === '/api/llama/chat') {
+      if (requireAuth(req, res)) return;
       const body = parseJSON(await readBody(req));
       const messages = validChatMessages(body && body.messages);
       if (!messages) {
@@ -1247,7 +1447,14 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`[mittigrid] v0.4.0 coordinator listening on http://localhost:${PORT}`);
+  console.log(`[mittigrid] v0.8.0 coordinator listening on http://localhost:${PORT}`);
+  console.log(`[mittigrid] auth: grid secret on (${SECRET_SOURCE}) — devices join with --token; dashboard and status stay open`);
+  if (SECRET_SOURCE.startsWith('new')) {
+    console.log(`[mittigrid] grid secret: ${GRID_SECRET}`);
+    console.log(`[mittigrid] give it to every device:  node agent.js --token <secret>   (kept in state/grid-secret)`);
+  }
+  console.log(`[mittigrid] state: saved to state/coordinator-state.json — survives restarts`);
+  console.log(`[mittigrid] discovery: beaconing on UDP ${DISCOVERY_UDP} — agents without --coord find this coordinator automatically`);
   console.log(`[mittigrid] dashboard: http://localhost:${PORT}/  |  chat: http://localhost:${PORT}/chat  |  status: http://localhost:${PORT}/status.json`);
   console.log(`[mittigrid] model: ${MODEL_LAYERS} layers, sharded across agents — POST /model/infer to run a pass`);
   console.log(`[mittigrid] llama: GET /llama/status | GET /llama/command?model=<file.gguf> (needs rpc-server on a device)`);
@@ -1258,3 +1465,22 @@ server.listen(PORT, () => {
 // stale (a "leave"), redistributes layers, and picks up any rebalance that
 // was skipped while an inference pass was in flight.
 setInterval(() => rebalance('sweep'), SWEEP_MS);
+
+// v0.8: flush state a couple of seconds after anything changed, and once
+// more on Ctrl+C. The file is tiny; the write is tmp+rename (crash-safe).
+setInterval(() => {
+  if (stateDirty) saveState();
+}, 2000);
+
+// v0.8: announce the grid on the LAN so agents need no flags at all. The
+// discovery socket is unref'd — it never keeps this process alive. The UDP
+// port can be overridden (MITTI_DISCOVERY_PORT) to run two grids on one LAN.
+const DISCOVERY_UDP = Number(process.env.MITTI_DISCOVERY_PORT) || DISCOVERY_PORT;
+const beacon = startBeacon({ port: PORT, name: os.hostname(), udpPort: DISCOVERY_UDP });
+
+process.on('SIGINT', () => {
+  saveState();
+  beacon.close();
+  console.log('[mittigrid] state saved — bye');
+  process.exit(0);
+});

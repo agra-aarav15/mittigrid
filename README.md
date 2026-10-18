@@ -9,13 +9,18 @@ Every home already has a datacenter hiding in plain sight: processors sitting id
 ## Quickstart — the real thing, end to end
 
 ```
-# 1. start the coordinator (the laptop)
+# 1. start the coordinator (the laptop) — the first run prints the grid
+#    secret and saves it to state/grid-secret
 node coordinator.js
 
-# 2. join devices
-#    laptop / any PC:
+# 2. join devices — every device needs that secret
+#    laptop / any PC (on the coordinator machine it is found automatically):
 node agent.js
-#    every Android phone (Termux) — asks one question, does everything else:
+#    from other machines (same LAN: no address needed — discovery finds it):
+node agent.js --token <secret>
+#    to pin the coordinator explicitly (or over Tailscale):
+node agent.js --coord http://<pc-ip>:7400 --token <secret>
+#    every Android phone (Termux) — asks two questions, does everything else:
 sh scripts/onboard-phone.sh
 
 # 3. copy the llama-server command the coordinator generates from the live
@@ -126,15 +131,87 @@ node coordinator.js          # terminal 1 — dashboard at http://localhost:7400
 node agent.js                # terminal 2 — joins as <hostname>:<pid>, hosts layers
 ```
 
-Join from another device on the LAN:
+Join from another device on the LAN (the grid secret came from the coordinator's first start; it lives in `state/grid-secret`):
 
 ```
-node agent.js --coord http://<pc-ip>:7400 --name old-phone-1
+node agent.js --coord http://<pc-ip>:7400 --name old-phone-1 --token <secret>
 ```
 
-Options: `agent.js --name <name> --coord <url> --port <shard-port>` · coordinator port: `PORT=7400` · llama-server target for chat: `MITTI_LLAMA_HOST` / `MITTI_LLAMA_PORT`.
+Options: `agent.js --name <name> --coord <url> --port <shard-port> --token <secret>` (or `MITTI_TOKEN`) · coordinator port: `PORT=7400` · llama-server target for chat: `MITTI_LLAMA_HOST` / `MITTI_LLAMA_PORT`.
 
 Endpoints: `POST /model/infer {"input":[8 numbers]}` runs one toy-model pass · `GET /model/status` shows the shard map and last trace · `GET /llama/status` · `GET /llama/command?model=<file.gguf>` (RPC worker pool) · `GET /api/llama/chat-config` and `POST /api/llama/chat {"messages":[...]}` (grid chat bridge) · `POST /job` for distributed CPU tasks.
+
+## Windows: join on boot (first-class agent)
+
+v0.5, so far, is about being a first-class citizen on Windows — this section is the first piece.
+
+A Windows PC should join the grid on its own — not sit in a terminal someone has to keep open. Zero npm dependencies, Windows built-ins only: one Task Scheduler task (`schtasks`-style, registered through PowerShell's `Register-ScheduledTask` — same Windows Task Scheduler, but paths with spaces survive), a tray icon built from the WinForms that ship with Windows, and the agent's own `--windows-service` mode.
+
+Install (from the mittigrid folder), two questions asked:
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\install-windows-service.ps1
+```
+
+What it does: finds Node.js (needs 20+), asks for the coordinator's address (Enter = `http://localhost:7400`, same forgiving format as the phone onboarding — `192.168.1.5` alone works, `http://` and `:7400` are filled in), asks for the grid token (found automatically in `state\grid-secret` when this PC runs the coordinator), checks the coordinator answers (a warning if not — the agent retries every 3s forever, so writing the address now is not a point of failure), registers the task, and starts the tray + agent right away.
+
+What you get:
+
+- **A tray icon next to the clock** — visible proof the grid is running, with a menu: open dashboard, open grid chat, start/stop the agent, view the log. Right-click → **Stop agent** to leave the grid; **Exit tray** only closes the icon.
+- **No terminal left open** — the agent runs hidden under `--windows-service`. Everything it prints also lands in `logs\agent.log` (readable from the tray menu; rotated to `agent.old.log` past 1 MB).
+- **Joins at logon, survives reboot** — the task triggers at logon, so after a reboot the PC re-joins as soon as you log on. While the PC is locked the agent keeps running (the session survives lock). Honest note: a PC sitting at the login screen *before* you log on is not joined yet.
+- **One device row, not one per boot** — in service mode the default agent name is just the hostname (`--name` still works), so every reboot shows the same device with a fresh `lastSeen` instead of piling up `hostname:pid` rows.
+- **No admin rights needed** — the task belongs to your user, not the system.
+
+Remove it when you want:
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\install-windows-service.ps1 -Remove
+```
+
+Honest Windows notes:
+
+- **Battery standby does not trigger on Windows** — the battery reader is Termux-only, so a Windows laptop on 10% keeps full participation. Unplug responsibly.
+- **llama.cpp's `rpc-server` binary itself is still unauthenticated** — MittiGrid's coordinator and shard servers now check the grid secret, but rpc-server is a stock llama.cpp program. Trusted LAN/Tailscale only, as always.
+- **Manual CLI is the same command, plus the token**: `node agent.js --token <secret>` (on the coordinator machine the token is found automatically); `--windows-service` is additive (log file + pid file + stable name, nothing more).
+
+## What v0.6 adds (honest)
+
+v0.6 advertises real hardware instead of only RAM — `curl http://localhost:7400/status.json` shows it per agent and the dashboard renders it:
+
+- **cpuCores** — logical CPU count (`os.cpus().length`)
+- **gpu** — `{vendor, name, vramGB}`: the adapter with the most VRAM, probed once at boot via Windows built-ins (`wmic`, PowerShell CIM fallback). `null` when undetectable — never guessed.
+- **diskFreeGB** — free space on the system drive, GB
+- **networkMbps** — fastest enabled adapter link speed, Mbps hint. `null` on builds that expose no adapter class — honestly absent, never invented.
+
+Probed once at boot (lib/resources.js) and carried with every 3s heartbeat, so an idling device costs the grid almost nothing. On Windows probe once at boot via built-ins (`wmic`/PowerShell CIM), not on every heartbeat. The coordinator stores the snapshot in each agent record and renders it in the agents table (`gpu`, `vram gb`, `disk gb`, `net mbps`).
+
+## What v0.7 adds (honest)
+
+v0.7 gives the grid a lock. Until now anyone reaching port 7400 could join and take jobs; now every route that changes the grid or spends compute requires one shared secret:
+
+- **The coordinator makes the secret on its first start** (64 random hex characters, `crypto.randomBytes`), prints it once, and keeps it in `state/grid-secret`. No accounts, no sign-up — one token, like a Wi-Fi password.
+- **Devices join with it**: `node agent.js --token <secret>` or `MITTI_TOKEN`. On the coordinator machine the agent finds `state/grid-secret` automatically. The Windows installer and the phone onboarding ask for it and remember it (the phone keeps it in `~/.mittigrid-token`, chmod 600).
+- **Protected**: `/join`, `/poll`, `/result`, `/job`, `/model/infer`, `/model/next`, `POST /api/llama/chat`, and every agent's `POST /shard/run` (hops carry the secret too). Missing or wrong token → HTTP 401 with a plain-word error.
+- **Open (read-only)**: the dashboard `/`, chat page `/chat`, `/status.json`, `/model/status`, `/llama/status`, `/llama/command`, `/api/llama/chat-config`, `/shard/status`. They show the same information the dashboard shows anyway; nothing there changes state or spends compute.
+- **Constant-time comparison** — a stranger cannot learn the token by measuring how long wrong guesses take to fail (`crypto.timingSafeEqual`).
+- **Not yet per-device keys**: one leaked device leaks the shared secret and means re-keying the fleet. Per-device identities with a ban list are the honest next step (roadmap).
+
+What v0.7 does **not** do: encrypt traffic (still HTTP on your LAN) or protect llama.cpp's own `rpc-server` binary (state surviving restarts arrived in v0.8).
+
+## What v0.8 adds (honest)
+
+**The coordinator forgets nothing anymore.** `state/coordinator-state.json` keeps every device the grid has seen, the job history, the shard map and the last generated llama command. Restart the coordinator and `/status.json` still shows them: devices that are gone stay visible but offline — the honest picture — and flip back online on their next heartbeat. Jobs that were mid-flight go back to the queue. The write is tmp+rename every couple of seconds when something changed (node:fs only, no database), and the file is gitignored along with the grid secret.
+
+**Agents find the coordinator by themselves.** The coordinator broadcasts a small UDP beacon every 2 seconds (`lib/discovery.js`, port 7411). An agent started without `--coord` listens for it and joins whoever answers:
+
+```
+node agent.js --token <secret>
+```
+
+On a quiet network (or when a firewall eats UDP) the agent says so plainly and falls back to `http://localhost:7400` — it never invents an address. `--coord` always wins when given. Windows may ask for firewall permission for UDP 7411 the first time; allow it if you want zero-flag joining on that PC.
+
+**Speed research, measured not promised.** `docs/SPEED-RESEARCH.md` explains the three ways multi-device compute can make one model faster (pipeline, tensor-parallel, GPU offload) and reports the first real experiment: `scripts/bench-tensor-parallel.mjs` splits a matvec across two processes over HTTP loopback. Measured on the lab laptop (i7-8550U): 512x512 → 0.12x (splitting loses badly), 2048x2048 → 0.84x, 3072x3072 → 1.16-1.20x — bit-for-bit exact, but only worth it when the math dwarfs one round-trip. The honest conclusion and the next measurements (real llama.cpp, real Wi-Fi) are in the doc.
 
 ## Tailscale tip
 
@@ -148,8 +225,11 @@ The mesh works across the internet and stays private — no ports forwarded, no 
 
 ## Roadmap
 
+- [x] ~~Coordinator persistence and UDP auto-discovery~~ (v0.8) — agents find the coordinator with zero flags
+- [x] ~~First speed measurement~~ (v0.8, docs/SPEED-RESEARCH.md) — tensor-split crossover measured; real llama.cpp + Wi-Fi benchmarks next
+- [ ] Measure the real thing: generated llama-server command, 1 vs 2 vs 3 devices, tokens/sec on the LAN (needs a real GGUF download)
+- [ ] Per-device keys with a ban list — revoke one leaked device without re-keying the fleet
 - [ ] Streaming answers in grid chat (tokens as they arrive)
-- [ ] Tailscale auto-discovery — agents find the coordinator with zero flags
 - [ ] WebGPU devices — phones and laptops contributing their GPUs
 - [ ] Sandbox hardening — beyond `node:vm`, real isolation per job
 - [ ] Job retry when an agent disappears mid-task

@@ -67,16 +67,28 @@ On every Android phone (Termux), one command does the whole join:
 sh scripts/onboard-phone.sh
 ```
 
-It asks one question (the coordinator's address), installs Node.js, builds
-llama.cpp's `rpc-server` (15-40 minutes once), starts it in the background,
-and runs the agent. Full walk-through is inside the script — every step
-explains itself.
+It asks two questions (the coordinator's address and the grid token), installs
+Node.js, builds llama.cpp's `rpc-server` (15-40 minutes once), starts it in
+the background, and runs the agent. Full walk-through is inside the script —
+every step explains itself.
 
 On the laptop itself (or any other PC), the agent is just:
 
 ```
 node agent.js
 ```
+
+On the coordinator machine the token is found automatically (`state/grid-secret`).
+From any OTHER machine, pass it explicitly:
+
+```
+node agent.js --coord http://<laptop-ip>:7400 --token <secret>
+```
+
+On the same LAN you can also skip `--coord` entirely: since v0.8 the coordinator
+beacons on UDP 7411 and an agent finds it by itself (`node agent.js --token
+<secret>`). If the beacon is blocked, the agent says so and falls back — pin
+`--coord` when in doubt.
 
 Watch the dashboard: every device should appear under **AGENTS**, and every
 device running `rpc-server` under **REAL MODEL** with its RAM and a battery
@@ -164,12 +176,17 @@ MITTI_FAKE_BATTERY='{"level":80,"charging":true}'  node agent.js   # full member
 
 ## Safety checklist (read before running rpc-server)
 
-- [ ] **rpc-server has NO authentication.** Anyone who can reach the port can
-      use it and read everything that flows through it. Trusted home LAN or
-      Tailscale only — never a public/campus/cafe Wi-Fi, never port-forwarded,
-      never exposed to the internet.
-- [ ] Same rule for the coordinator: it accepts jobs and results from anyone
-      who can reach port 7400.
+- [ ] **The MittiGrid coordinator and shard servers now check a grid secret**
+      (v0.7): every device joins with `--token <secret>` (or `MITTI_TOKEN`),
+      and requests without it are rejected. The token is created and printed
+      by the coordinator's first start, and lives in `state/grid-secret`.
+      Treat it like a Wi-Fi password; hand it only to devices you own.
+- [ ] **llama.cpp's `rpc-server` binary itself still has NO authentication.**
+      Anyone who can reach the port can use it and read everything that flows
+      through it. Trusted home LAN or Tailscale only — never a public/campus/
+      cafe Wi-Fi, never port-forwarded, never exposed to the internet.
+- [ ] Keep `state/grid-secret` out of screenshots, chats and git. It is in
+      `.gitignore` by default — do not override that.
 - [ ] Phones plugged in for long sessions — the battery rule will otherwise
       bench them mid-run, by design.
 - [ ] Everything stays on your hardware. No API keys, no cloud, no telemetry.
@@ -180,9 +197,13 @@ MITTI_FAKE_BATTERY='{"level":80,"charging":true}'  node agent.js   # full member
   and got nothing. Start the generated command on the laptop; the page prints
   the exact command to run. When llama-server is up, reload the page.
 - **"no rpc workers" and no command is generated** — no device is advertising
-  rpc-server yet. Run `scripts/onboard-phone.sh` on a phone, or `node agent.js`
-  with rpc-server running locally. `GET /llama/status` shows what the
-  coordinator can see.
+  rpc-server yet. Run `scripts/onboard-phone.sh` on a phone, or `node agent.js
+  --token <secret>` with rpc-server running locally. `GET /llama/status` shows
+  what the coordinator can see.
+- **agent says "join rejected: grid secret required"** — the token is missing
+  or wrong. The coordinator printed it on its first start; it is also in
+  `state/grid-secret` on the coordinator machine. Run the agent with
+  `--token <secret>` (or set `MITTI_TOKEN`).
 - **llama-server exits with a model error** — usually an old llama.cpp build
   without Gemma 3n support (needs a mid-2025 or newer build), or a truncated
   download (the file must be ~3 GB, re-check the size).

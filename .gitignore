@@ -4,3 +4,9 @@ node_modules/
 # real model weights + llama.cpp binaries — downloaded, never committed
 models/
 tools/
+
+# machine-local agent runtime files (--windows-service mode writes them)
+logs/
+
+# coordinator state: the grid secret + persisted state. private, never committed.
+state/

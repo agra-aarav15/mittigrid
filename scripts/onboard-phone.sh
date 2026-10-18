@@ -1,8 +1,9 @@
 #!/bin/sh
-# MittiGrid v0.4 — one-shot phone onboarding for Termux (Android).
+# MittiGrid v0.7 — one-shot phone onboarding for Termux (Android).
 #
 # What this script does, in plain words:
 #   1. asks for the coordinator's address (the laptop running MittiGrid)
+#      and the grid token (the secret every device needs to join)
 #   2. installs Node.js, then builds llama.cpp's rpc-server on this phone
 #      (the slow part: 15-40 minutes on a mid-range phone — a one-time cost,
 #      re-running this script skips the build)
@@ -26,7 +27,8 @@ echo ""
 echo "This turns this phone into one worker in your MittiGrid."
 echo "The first run takes a while (building: 15-40 minutes on a"
 echo "mid-range phone). It is mostly automatic — you will only be"
-echo "asked one question. Plug the phone in now if you can."
+echo "asked two questions (address and token). Plug the phone in"
+echo "now if you can."
 echo ""
 
 # ---- [1/6] find the repo files ---------------------------------------------
@@ -77,6 +79,27 @@ mkdir -p "$(dirname "$SAVED")" 2>/dev/null || true
 echo "$COORD" > "$SAVED" 2>/dev/null || true
 echo "      -> will use: $COORD (saved, so next time just press Enter)"
 
+# Every grid is protected by one secret token. The coordinator printed it
+# the first time it started; it also lives in state/grid-secret on the laptop.
+SAVED_TOKEN="$HOME/.mittigrid-token"
+DEFAULT_TOKEN=""
+if [ -f "$SAVED_TOKEN" ]; then DEFAULT_TOKEN=$(cat "$SAVED_TOKEN" 2>/dev/null); fi
+echo ""
+echo "[2b/6] And the grid token — the secret every device needs to join."
+echo "       On the laptop running the coordinator it is in the file"
+echo "       state/grid-secret (it was also printed when it first started)."
+printf "Grid token%s: " "${DEFAULT_TOKEN:+ [press Enter to reuse the saved one]}"
+read -r TOKEN
+[ -z "$TOKEN" ] && TOKEN="$DEFAULT_TOKEN"
+if [ -z "$TOKEN" ]; then
+  echo "STOP: the token is required — the coordinator rejects joins without it."
+  echo "Find it in state/grid-secret on the laptop, then run me again."
+  exit 1
+fi
+echo "$TOKEN" > "$SAVED_TOKEN" 2>/dev/null || true
+chmod 600 "$SAVED_TOKEN" 2>/dev/null || true
+echo "      -> token saved on this phone (kept private, reused next time)"
+
 # ---- [3/6] install Node.js --------------------------------------------------
 echo ""
 echo "[3/6] installing Node.js (it runs the MittiGrid agent on this"
@@ -100,6 +123,18 @@ if node -e "fetch('$COORD/status.json',{signal:AbortSignal.timeout(5000)}).then(
   echo ""
   echo "Nothing important was changed yet — fix the problem and run me"
   echo "again. The address you typed is saved; just press Enter next time."
+  exit 1
+fi
+
+# Check the token NOW, not after the 15-40 minute build: a lightweight poll
+# only succeeds when the coordinator accepts this secret.
+echo "      checking the grid token (so a wrong one fails now, not later)..."
+if node -e "fetch('$COORD/poll?id=onboarding-check',{headers:{'x-mitti-token':'$TOKEN'},signal:AbortSignal.timeout(5000)}).then(r=>{if(!r.ok)throw 0;return r.json()}).then(()=>{console.log('      token accepted.')}).catch(()=>{console.log('      TOKEN REJECTED');process.exit(1)})"; then :; else
+  echo ""
+  echo "STOP: the coordinator answered, but rejected the grid token."
+  echo "The token is in state/grid-secret on the laptop (it was printed"
+  echo "when the coordinator first started). Copy it exactly — no spaces,"
+  echo "no quotes — and run me again."
   exit 1
 fi
 
@@ -162,4 +197,4 @@ echo "    AGENTS and REAL MODEL within a few seconds."
 echo "  - Then chat at:  http://<laptop-ip>:7400/chat"
 echo ""
 export MITTI_RPC_PORT=50052
-exec node "$REPO_DIR/agent.js" --coord "$COORD"
+exec node "$REPO_DIR/agent.js" --coord "$COORD" --token "$TOKEN"
