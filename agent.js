@@ -501,7 +501,7 @@ console.log(
   `[mittigrid] agent ${NAME} -> ${COORD} ` +
     `(platform=${info.platform} cpus=${info.cpus} mem=${(info.totalMem / 1073741824).toFixed(1)}GB)`
 );
-console.log(`[mittigrid] grid secret loaded from ${TOKEN_SOURCE}`);
+console.log(`[mittigrid] password loaded from ${TOKEN_SOURCE}`);
 
 // Main loop: heartbeat every 3s while idle; grab the next job immediately
 // after finishing one so busy agents are never throttled by the cadence.

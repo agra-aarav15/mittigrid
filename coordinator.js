@@ -590,7 +590,28 @@ function dashboardHTML() {
   // copyable command uses a placeholder model name; /llama/command?model=... is authoritative
   const llama = llamaStatus(LLAMA_MODEL_PLACEHOLDER);
 
-  const agentRows = st.agents.map((a) => {
+  // plain-words pass: the top of the page speaks simple words. The raw
+  // hardware numbers moved one click away, into the "technical details" fold.
+  const plainPlatform = (p) => p === 'win32' ? 'Windows PC'
+    : p === 'darwin' ? 'Mac'
+    : p === 'android' ? 'Android phone'
+    : p === 'linux' ? 'Linux / Android'
+    : (p || '?');
+  const agentStatus = (a) => !a.online
+    ? '<span class="dot off"></span><span class="mut">offline</span>'
+    : a.standby
+      ? '<span class="dot warn"></span><span class="s-warn">resting, low battery</span>'
+      : a.busy
+        ? '<span class="dot warn"></span><span class="s-warn">working</span>'
+        : '<span class="dot ok"></span><span class="s-ok">connected</span>';
+  const agentRows = st.agents.map((a) => `      <tr${a.online ? '' : ' class="dim"'}>
+        <td>${esc(a.id)}</td>
+        <td>${esc(plainPlatform(a.info && a.info.platform))}</td>
+        <td>${agentStatus(a)}</td>
+        <td class="num">${a.jobsDone}</td>
+      </tr>`).join('\n') || '      <tr><td colspan="4" class="dim">nothing here yet — to add this computer, run: node agent.js</td></tr>';
+
+  const agentDetailRows = st.agents.map((a) => {
     const mem = a.info && a.info.totalMem ? (a.info.totalMem / 1073741824).toFixed(1) : '?';
     const cpus = a.info && a.info.cpus != null ? a.info.cpus : '?';
     const plat = a.info && a.info.platform ? a.info.platform : '?';
@@ -599,58 +620,62 @@ function dashboardHTML() {
     const gpuVram = res.gpu && res.gpu.vramGB != null ? res.gpu.vramGB : '—';
     const diskFree = res.diskFreeGB != null ? res.diskFreeGB : '—';
     const netMbps = res.networkMbps != null ? res.networkMbps.toFixed(0) : '—';
-    const seen = a.online ? '<span class="dot"></span>online' : `${a.lastSeenAgo}s ago`;
+    const seen = a.online ? 'now' : `${a.lastSeenAgo}s ago`;
     return `      <tr${a.online ? '' : ' class="dim"'}>
         <td>${esc(a.id)}</td>
         <td>${esc(plat)}</td>
         <td class="num">${esc(cpus)}</td>
         <td class="num">${esc(mem)}</td>
-        <td class="num">${gpuName}</td>
+        <td>${gpuName}</td>
         <td class="num">${gpuVram}</td>
         <td class="num">${diskFree}</td>
         <td class="num">${netMbps}</td>
-        <td>${a.busy ? '<span class="run">busy</span>' : '<span class="mut">idle</span>'}</td>
-        <td class="num">${a.jobsDone}</td>
         <td class="num">${seen}</td>
       </tr>`;
-  }).join('\n') || '      <tr><td colspan="11" class="dim">no agents yet — run: node agent.js</td></tr>';
+  }).join('\n') || '      <tr><td colspan="9" class="dim">no computers have joined yet</td></tr>';
 
   const shardRows = model.shards.map((s) => `      <tr>
         <td>${esc(s.agent)}</td>
         <td class="num">${esc(s.range)}</td>
         <td class="num">${s.lastHopMs != null ? s.lastHopMs : '—'}</td>
-      </tr>`).join('\n') || '      <tr><td colspan="3" class="dim">no shard-capable agents yet — layers unassigned</td></tr>';
+      </tr>`).join('\n') || '      <tr><td colspan="3" class="dim">no parts assigned yet — waiting for helpers to join</td></tr>';
 
-  const statusCls = (s) => (s === 'done' ? 'ok' : s === 'running' ? 'run' : s === 'queued' ? 'mut' : 'err');
+  const plainJobType = (t) => t === 'primes' ? 'count primes'
+    : t === 'wordcount' ? 'count words'
+    : (t || '?');
+  const plainJobStatus = (s) => s === 'done' ? 'finished' : s === 'running' ? 'working' : s === 'queued' ? 'waiting' : 'failed';
+  const statusCls = (s) => (s === 'done' ? 's-ok' : s === 'running' ? 's-run' : s === 'queued' ? 'mut' : 's-err');
+  const fmtMs = (ms) => ms == null ? '—' : ms >= 1000 ? (ms / 1000).toFixed(1) + ' s' : ms + ' ms';
   const jobRows = st.jobs.map((j) => `      <tr>
         <td>${esc(j.id)}</td>
-        <td>${esc(j.batch)}</td>
-        <td>${esc(j.type)}</td>
-        <td class="${statusCls(j.status)}"${j.error ? ` title="${esc(j.error)}"` : ''}>${esc(j.status)}</td>
+        <td>${esc(plainJobType(j.type))}</td>
+        <td class="${statusCls(j.status)}"${j.error ? ` title="${esc(j.error)}"` : ''}>${plainJobStatus(j.status)}</td>
         <td>${esc(j.agent || '—')}</td>
-        <td class="num">${j.ms != null ? j.ms : '—'}</td>
-      </tr>`).join('\n') || '      <tr><td colspan="6" class="dim">no jobs yet — POST /job {"type":"primes","start":1,"end":1600000,"chunks":8}</td></tr>';
+        <td class="num">${fmtMs(j.ms)}</td>
+      </tr>`).join('\n') || '      <tr><td colspan="5" class="dim">no jobs yet — nothing has been asked of the grid so far</td></tr>';
 
   // ---- v0.3: REAL MODEL section (llama.cpp RPC pool) ----
   const batteryChip = (b) => b == null
-    ? '<span class="mut">no battery data</span>'
+    ? '<span class="mut">—</span>'
     : b.low
-      ? `<span class="chip warn" title="standby until charged">low ${esc(b.level)}%</span>`
+      ? `<span class="chip warn" title="rests until charged">low ${esc(b.level)}%</span>`
       : `<span class="chip" title="${b.mocked ? 'mocked reading' : 'live reading'}">${b.charging ? 'charging' : 'ok'} ${esc(b.level)}%</span>`;
   const llamaRows = llama.workers.map((w) => `      <tr>
         <td>${esc(w.agent)}</td>
-        <td>${esc(w.host)}:${esc(w.port)}</td>
         <td class="num">${esc(w.ramGB)}</td>
         <td>${batteryChip(w.battery)}</td>
-      </tr>`).join('\n') || '      <tr><td colspan="4" class="dim">no rpc workers yet — run rpc-server on a device (docs/REAL-MODELS.md)</td></tr>';
+      </tr>`).join('\n') || '      <tr><td colspan="3" class="dim">no helpers yet — a computer that runs the big model joins automatically</td></tr>';
+  const helperAddrNote = llama.workers.length
+    ? `    <p class="stats mut">helper addresses: ${llama.workers.map((w) => `${esc(w.agent)} ${esc(w.host)}:${esc(w.port)}`).join(' &middot; ')}</p>`
+    : '';
   const standbyAgents = st.agents.filter((a) => a.online && a.standby);
   const standbyNote = standbyAgents.length
-    ? ` &middot; <span class="dim">standby: ${standbyAgents.map((a) => esc(a.id)).join(', ')} (low battery — recovers on charge)</span>`
+    ? ` &middot; <span class="mut">resting (low battery): ${standbyAgents.map((a) => esc(a.id)).join(', ')}</span>`
     : '';
   const cmdBlock = llama.command
     ? `  <pre class="cmd">${esc(llama.command)}</pre>
-  <p class="stats">copy to the laptop that runs llama-server &middot; when it is up, open <a href="/chat">grid chat</a> &middot; replace the model file name if you use another &middot; guide: <b>docs/REAL-MODELS.md</b></p>`
-    : '  <p class="stats dim">waiting for rpc workers — see docs/REAL-MODELS.md</p>';
+  <p class="stats">copy this line into a terminal on the computer that will run the big model &middot; when it is running, open <a href="/chat">chat</a> to talk to it &middot; guide: <b>docs/REAL-MODELS.md</b></p>`
+    : '  <p class="stats dim">waiting for helpers — full guide: docs/REAL-MODELS.md</p>';
 
   // ---- v0.3: PULSE MAP state (must survive the meta-refresh cycle) ----
   const pulse = {
@@ -659,8 +684,8 @@ function dashboardHTML() {
   };
   const pulseJSON = JSON.stringify(pulse).replace(/</g, '\\u003c');
   const pulseNote = model.lastTrace
-    ? `last pass <b>${esc(model.lastInferenceMs)}ms</b> &middot; <b>${model.lastTrace.length}</b> hop(s) &middot; the pulse replays on each refresh`
-    : 'no inference yet — POST <b>/model/infer {"input":[8 numbers]}</b>';
+    ? `last trip took <b>${esc(model.lastInferenceMs)} ms</b> across <b>${model.lastTrace.length}</b> computer(s) &middot; the animation replays on each refresh`
+    : 'each dot is a computer holding a part of the big model — when a trip runs, you will see a pulse travel between them';
 
   return `<!doctype html>
 <html lang="en">
@@ -708,9 +733,18 @@ function dashboardHTML() {
   td.num, th.num { text-align:right; }
   .dim { opacity:.5; }
   .mut { color:#a3a3a3; }
-  .dot { background:#fafafa; border-radius:50%; display:inline-block; height:8px; margin-right:8px; vertical-align:-1px; width:8px; box-shadow:0 0 8px #fafafa; }
-  .ok, .run, .err { color:#fafafa; }
-  .run, .err { font-weight:600; }
+  .dot { border-radius:50%; display:inline-block; height:9px; margin-right:8px; vertical-align:-1px; width:9px; }
+  .dot.ok { background:#4ade80; box-shadow:0 0 9px rgba(74,222,128,.75); }
+  .dot.warn { background:#fbbf24; box-shadow:0 0 9px rgba(251,191,36,.75); }
+  .dot.off { background:#525252; }
+  .s-ok { color:#4ade80; }
+  .s-run, .s-warn { color:#fbbf24; font-weight:600; }
+  .s-err { color:#f87171; font-weight:600; }
+  details { background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.10); border-radius:12px; margin:26px 0 8px; padding:2px 18px 10px; }
+  summary { color:#a3a3a3; cursor:pointer; font-size:11px; font-weight:700; letter-spacing:.12em; list-style:none; padding:14px 0; text-transform:uppercase; }
+  summary::-webkit-details-marker { display:none; }
+  summary::before { content:"+ "; }
+  details[open] summary::before { content:"- "; }
   .chip { border:1px solid rgba(255,255,255,0.2); border-radius:6px; font-size:11px; padding:2px 8px; white-space:nowrap; background:rgba(255,255,255,0.05); }
   .chip.warn { font-weight:700; }
   .cmd { background:rgba(0,0,0,0.45); border:1px solid rgba(255,255,255,0.12); font:12px/1.7 ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
@@ -724,34 +758,32 @@ function dashboardHTML() {
 </head>
 <body>
 <div class="glass">
-  <h1>MittiGrid <span>v0.8 &middot; every device you own, one brain</span></h1>
-  <p class="stats">agents online <b>${st.stats.online}</b> &middot; queued <b>${st.stats.queued}</b> &middot; done <b>${st.stats.done}</b> &middot; grid secret <b>on</b> &middot; <a href="/chat">grid chat</a></p>
-  <h2>agents</h2>
+  <h1>MittiGrid <span>all your computers, working as one</span></h1>
+  <p class="stats">connected <b>${st.stats.online}</b> of <b>${st.agents.length}</b> computers &middot; jobs waiting <b>${st.stats.queued}</b> &middot; finished <b>${st.stats.done}</b> &middot; password <b>set</b> &middot; <a href="/chat"><b>talk to the model</b></a></p>
+  <h2>YOUR COMPUTERS</h2>
   <table>
-    <thead><tr><th>name</th><th>platform</th><th class="num">cpus</th><th class="num">ram gb</th><th class="num">gpu</th><th class="num">vram gb</th><th class="num">disk gb</th><th class="num">net mbps</th><th>busy</th><th class="num">done</th><th class="num">last seen</th></tr></thead>
+    <thead><tr><th>computer</th><th>what it is</th><th>status</th><th class="num">jobs done</th></tr></thead>
     <tbody>
 ${agentRows}
     </tbody>
   </table>
-  <h2>MODEL SHARDS</h2>
-  <p class="stats"><b>${model.layers}</b> layers &middot; <b>${model.shards.length}</b> shard(s) &middot; ${model.ready ? 'ready' : 'waiting for shard agents'}${model.lastInferenceMs != null ? ` &middot; last pass <b>${model.lastInferenceMs}ms</b>` : ''}${model.passCount ? ` &middot; <b>${model.passCount}</b> pass(es) served` : ''}</p>
+  <h2>JOBS</h2>
   <table>
-    <thead><tr><th>agent</th><th class="num">layers</th><th class="num">last hop ms</th></tr></thead>
+    <thead><tr><th>job</th><th>what it does</th><th>status</th><th>computer</th><th class="num">time</th></tr></thead>
     <tbody>
-${shardRows}
+${jobRows}
     </tbody>
   </table>
-  <p class="stats">run inference: POST <b>/model/infer</b> {"input":[8 numbers]}</p>
-  <h2>REAL MODEL</h2>
-  <p class="stats"><b>${llama.workers.length}</b> rpc worker(s) &middot; ${llama.ready ? 'ready' : 'waiting for rpc agents'}${standbyNote}</p>
+  <h2>RUN A BIG MODEL</h2>
+  <p class="stats">big models are too large for one computer, so the computers you add share the work &middot; <b>${llama.workers.length}</b> helper(s) ready &middot; ${llama.ready ? 'the big model can run now' : 'waiting for a helper'}${standbyNote}</p>
   <table>
-    <thead><tr><th>agent</th><th>rpc</th><th class="num">ram gb</th><th>battery</th></tr></thead>
+    <thead><tr><th>computer</th><th class="num">memory gb</th><th>battery</th></tr></thead>
     <tbody>
 ${llamaRows}
     </tbody>
   </table>
 ${cmdBlock}
-  <h2>PULSE MAP</h2>
+  <h2>THE MAP</h2>
   <canvas id="pulse" width="860" height="150"></canvas>
   <p class="stats">${pulseNote}</p>
   <script>
@@ -794,7 +826,7 @@ ${cmdBlock}
           ctx.fillStyle = '#737373';
           ctx.font = '12px monospace';
           ctx.textAlign = 'center';
-          ctx.fillText('no shard agents yet - the map lights up when devices join', W / 2, CY);
+          ctx.fillText('no computers holding model parts yet - dots appear when helpers join', W / 2, CY);
           return; // nothing to animate; the next refresh carries new state
         }
         // link line
@@ -853,15 +885,28 @@ ${cmdBlock}
       requestAnimationFrame(draw);
     })();
   </script>
-  <h2>jobs</h2>
-  <table>
-    <thead><tr><th>id</th><th>batch</th><th>type</th><th>status</th><th>agent</th><th class="num">ms</th></tr></thead>
-    <tbody>
-${jobRows}
-    </tbody>
-  </table>
+  <details>
+    <summary>technical details</summary>
+    <h2>EVERY COMPUTER, EVERY NUMBER</h2>
+    <table>
+      <thead><tr><th>computer</th><th>platform</th><th class="num">cpus</th><th class="num">ram gb</th><th>gpu</th><th class="num">vram gb</th><th class="num">disk gb free</th><th class="num">net mbps</th><th class="num">last seen</th></tr></thead>
+      <tbody>
+${agentDetailRows}
+      </tbody>
+    </table>
+    <h2>MODEL PARTS</h2>
+    <p class="stats"><b>${model.layers}</b> parts in the model &middot; <b>${model.shards.length}</b> computer(s) holding them &middot; ${model.ready ? 'ready' : 'waiting for helpers'}${model.lastInferenceMs != null ? ` &middot; last trip <b>${model.lastInferenceMs} ms</b>` : ''}${model.passCount ? ` &middot; <b>${model.passCount}</b> trip(s) run` : ''}</p>
+    <table>
+      <thead><tr><th>computer</th><th class="num">parts</th><th class="num">last hop ms</th></tr></thead>
+      <tbody>
+${shardRows}
+      </tbody>
+    </table>
+${helperAddrNote}
+    <p class="stats">programmers: run a test trip with <b>POST /model/infer</b> {"input":[8 numbers]} &middot; raw data: <a href="/status.json">/status.json</a> &middot; add computers with <b>node agent.js --token &lt;password&gt;</b></p>
+  </details>
   <footer>
-    <div>MittiGrid v0.8.0 &middot; coordinator :${PORT} &middot; <a href="/chat">/chat</a> &middot; refreshes every 3s</div>
+    <div>MittiGrid v0.8.0 &middot; this page refreshes every 3 seconds &middot; <a href="/chat">chat</a></div>
     <div>MittiGrid &middot; free &amp; open source &middot; pool every device you own</div>
   </footer>
 </div>
@@ -880,7 +925,7 @@ function chatHTML() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MittiGrid — grid chat</title>
+<title>MittiGrid — chat</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -928,30 +973,30 @@ function chatHTML() {
 </head>
 <body>
 <div class="glass">
-  <h1>MittiGrid <span>grid chat &middot; one real model, real numbers</span></h1>
-  <p class="stats"><a href="/">dashboard</a> &middot; every answer reports only <b>measured</b> tokens/sec — read from llama-server's own timings, or a labeled wall-clock fallback. never invented.</p>
+  <h1>MittiGrid <span>chat &middot; a real model, real numbers</span></h1>
+  <p class="stats"><a href="/">home</a> &middot; the answers come from the real model your computers share &middot; every speed number is <b>measured</b>, never guessed.</p>
 
-  <div id="setup" class="notice dim">checking for llama-server…</div>
+  <div id="setup" class="notice dim">checking if the model is running…</div>
 
   <h2>CHAT</h2>
   <div id="log"></div>
-  <textarea id="prompt" placeholder="type a prompt for the model, then press Enter"></textarea>
+  <textarea id="prompt" placeholder="type your message for the model, then press Enter"></textarea>
   <button id="send">SEND</button>
   <button id="clear">CLEAR</button>
   <span class="mut" id="hint"></span>
 
-  <h2>LAST ANSWER — REAL NUMBERS</h2>
-  <div id="realstats" class="stats dim">nothing yet — send a prompt.</div>
+  <h2>HOW FAST IT ANSWERED</h2>
+  <div id="realstats" class="stats dim">nothing yet — send a message.</div>
   <div id="splitwrap" hidden>
     <table>
-      <thead><tr><th>DEVICE SPLIT — WHO SERVED IT</th><th class="num">RAM GB</th><th class="num">SHARE OF TENSOR-SPLIT</th></tr></thead>
+      <thead><tr><th>WHICH COMPUTERS HELPED</th><th class="num">memory gb</th><th class="num">share</th></tr></thead>
       <tbody id="splitbody"></tbody>
     </table>
   </div>
-  <p class="stats mut">honest expectation: Gemma 3n E2B on this laptop's CPU answers at roughly <b>5-10 tok/s</b> (measured on the dev laptop; 7.3 tok/s through the RPC grid). Phones joined to the pool add memory capacity — longer context, bigger models — not raw speed.</p>
+  <p class="stats mut">honest expectation: on this laptop alone, Gemma 3n E2B answers at about <b>5-10 tokens per second</b> (measured on the development laptop; 7.3 tokens/s with helpers in the pool). computers that join add memory — bigger models, longer conversations — not raw speed.</p>
 
   <footer>
-    <div>MittiGrid v0.8.0 &middot; grid chat &middot; <a href="/">dashboard</a></div>
+    <div>MittiGrid v0.8.0 &middot; chat &middot; <a href="/">home</a></div>
     <div>MittiGrid &middot; free &amp; open source &middot; pool every device you own</div>
   </footer>
 </div>
@@ -974,27 +1019,28 @@ function chatHTML() {
       function renderSetup(cfg) {
         if (!cfg || cfg.ok !== true) {
           setup.className = 'notice';
-          setup.innerHTML = 'the coordinator did not answer /api/llama/chat-config — is it running?';
+          setup.innerHTML = 'the main computer did not answer — is the coordinator still running?';
           return;
         }
         if (cfg.ready) {
           setup.className = 'notice';
-          setup.innerHTML = 'llama-server is up: <b>' + esc(cfg.llamaUrl) + '</b>' +
+          setup.innerHTML = 'the model is running: <b>' + esc(cfg.llamaUrl) + '</b>' +
             ' &middot; model <b>' + esc(cfg.model) + '</b>' +
-            ' &middot; rpc workers in pool: <b>' + cfg.workers + '</b>';
+            ' &middot; helpers in the pool: <b>' + cfg.workers + '</b>';
           return;
         }
         setup.className = 'notice';
-        let html = '<b>no llama-server is running right now</b> — the chat cannot answer until it starts.';
+        let html = '<b>the model is not running right now</b> — chat cannot answer until it starts.';
         if (cfg.command) {
-          html += '<p class="stats mut">on the laptop that serves the model, run exactly this' +
-            ' (generated from the ' + cfg.workers + ' rpc worker(s) currently in the pool):</p>' +
+          html += '<p class="stats mut">on the computer that will serve the model, run exactly this line' +
+            ' (built from the ' + cfg.workers + ' helper(s) currently in the pool):</p>' +
             '<pre class="cmd">' + esc(cfg.command) + '</pre>' +
-            '<p class="stats mut">when it is up, reload this page.</p>';
+            '<p class="stats mut">when it is running, reload this page.</p>';
         } else {
-          html += '<p class="stats mut">no rpc workers have joined the pool either, so there is no command to copy yet.' +
+          html += '<p class="stats mut">no helpers have joined the pool yet, so there is no line to run yet.' +
+            ' to add this computer: <b>node agent.js</b>.' +
             ' on an Android phone (Termux): <b>sh scripts/onboard-phone.sh</b> — it walks you through everything.' +
-            ' on this laptop: <b>node agent.js</b>. full guide: <b>docs/REAL-MODELS.md</b></p>';
+            ' full guide: <b>docs/REAL-MODELS.md</b></p>';
         }
         setup.innerHTML = html;
       }
@@ -1011,19 +1057,20 @@ function chatHTML() {
       function renderReal(r) {
         realstats.className = 'stats';
         const tps = r.tokensPerSecond != null
-          ? '<b>' + r.tokensPerSecond + '</b> tok/s'
-          : '<b>unavailable</b> tok/s';
+          ? '<b>' + r.tokensPerSecond + '</b> tokens/sec'
+          : '<b>unavailable</b> — the model did not report a speed';
+        const took = r.ms >= 1000 ? (r.ms / 1000).toFixed(1) + ' s' : r.ms + ' ms';
         realstats.innerHTML =
-          'tokens/sec: ' + tps +
-          ' <span class="mut">(source: ' + esc(r.tokensPerSecondSource || 'unknown') + ')</span><br>' +
-          'output tokens: <b>' + (r.tokens != null ? r.tokens : 'unknown') + '</b>' +
-          ' &middot; round trip: <b>' + r.ms + 'ms</b>' +
+          'speed: ' + tps +
+          ' <span class="mut">(' + esc(r.tokensPerSecondSource || 'unknown') + ')</span><br>' +
+          'answer length: <b>' + (r.tokens != null ? r.tokens : 'unknown') + '</b> tokens' +
+          ' &middot; took: <b>' + took + '</b>' +
           ' &middot; model: <b>' + esc(r.model || '') + '</b>';
         splitwrap.hidden = false;
         splitbody.innerHTML = (r.deviceSplit && r.deviceSplit.length)
           ? r.deviceSplit.map((d) =>
               '<tr><td>' + esc(d.agent) + '</td><td class="num">' + d.ramGB + '</td><td class="num">' + d.pct + '%</td></tr>').join('')
-          : '<tr><td colspan="3" class="dim">no rpc pool recorded for this answer — llama-server ran it on one machine</td></tr>';
+          : '<tr><td colspan="3" class="dim">this answer ran on one computer — no helpers were in the pool</td></tr>';
       }
 
       function renderFail(data) {
@@ -1031,7 +1078,7 @@ function chatHTML() {
         let html = '<b>failed:</b> ' + esc(data && data.error ? data.error : 'unknown error');
         if (data && data.command) {
           html += '<pre class="cmd">' + esc(data.command) + '</pre>' +
-            '<span class="mut">no llama-server answered — start it with the command above, then send again.</span>';
+            '<span class="mut">no model answered — start it with the line above, then send again.</span>';
         }
         realstats.innerHTML = html;
         splitwrap.hidden = true;
@@ -1042,9 +1089,9 @@ function chatHTML() {
       let token = localStorage.getItem('mitti-token') || '';
       function showTokenBox() {
         realstats.className = 'stats';
-        realstats.innerHTML = '<b>this grid is protected.</b> paste its grid token — it is printed on the ' +
-          'coordinator machine (state/grid-secret) and is remembered only in this browser.' +
-          '<div style="margin-top:8px"><input id="tokeninput" type="password" placeholder="grid token" autocomplete="off"> ' +
+        realstats.innerHTML = '<b>this grid is protected.</b> paste its password — it is printed on the ' +
+          'main computer and kept in <b>state/grid-secret</b>. it is remembered only in this browser.' +
+          '<div style="margin-top:8px"><input id="tokeninput" type="password" placeholder="password" autocomplete="off"> ' +
           '<button id="tokensave">SAVE</button></div>';
         const input = document.getElementById('tokeninput');
         document.getElementById('tokensave').addEventListener('click', () => {
@@ -1053,7 +1100,7 @@ function chatHTML() {
           token = v;
           localStorage.setItem('mitti-token', v);
           realstats.className = 'stats dim';
-          realstats.textContent = 'token saved — press SEND again to ask the model.';
+          realstats.textContent = 'password saved — press SEND again to ask the model.';
           promptEl.focus();
         });
         input.addEventListener('keydown', (e) => {
@@ -1071,7 +1118,7 @@ function chatHTML() {
         promptEl.value = '';
         busy = true;
         sendBtn.disabled = true;
-        hint.textContent = 'waiting for the model — the first prompt also loads it into memory, that one is slower';
+        hint.textContent = 'waiting for the model — the first message also loads it into memory, so it takes longer';
         fetch('/api/llama/chat', {
           method: 'POST',
           headers: token ? { 'content-type': 'application/json', 'x-mitti-token': token } : { 'content-type': 'application/json' },
@@ -1085,7 +1132,7 @@ function chatHTML() {
           } else {
             messages.pop(); // failed turn: no broken history, give the text back
             promptEl.value = text;
-            if (data && /grid secret/i.test(String(data.error || ''))) showTokenBox();
+            if (data && /(password|grid secret)/i.test(String(data.error || ''))) showTokenBox();
             else renderFail(data);
           }
         }).catch((e) => {
@@ -1400,7 +1447,7 @@ const server = http.createServer(async (req, res) => {
         try {
           data = await up.json();
         } catch {
-          return sendJSON(res, { ok: false, error: `llama-server at ${base} returned a non-JSON response (HTTP ${up.status})` }, 502);
+          return sendJSON(res, { ok: false, error: `the model at ${base} answered with something unexpected (HTTP ${up.status})` }, 502);
         }
         const out = chatResultFromUpstream(data, Date.now() - t0);
         if (!out.ok) {
@@ -1428,10 +1475,10 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         const workers = selectWorkers(llamaCandidates());
         const model = payload.model;
-        console.log(`[chat] llama-server unreachable at ${base} (${fetchErrText(e)})`);
+        console.log(`[chat] model unreachable at ${base} (${fetchErrText(e)})`);
         return sendJSON(res, {
           ok: false,
-          error: `no llama-server answered at ${base} (${fetchErrText(e)}). Start it on this machine with the command below, then send again.`,
+          error: `the model did not answer at ${base} (${fetchErrText(e)}). Start it on this machine with the line below, then send again.`,
           command: buildLlamaCommand(model, workers),
           workers: workers.length,
         }, 503);
@@ -1448,10 +1495,10 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`[mittigrid] v0.8.0 coordinator listening on http://localhost:${PORT}`);
-  console.log(`[mittigrid] auth: grid secret on (${SECRET_SOURCE}) — devices join with --token; dashboard and status stay open`);
+  console.log(`[mittigrid] password: on (${SECRET_SOURCE}) — add computers with --token; the dashboard stays open on your LAN`);
   if (SECRET_SOURCE.startsWith('new')) {
-    console.log(`[mittigrid] grid secret: ${GRID_SECRET}`);
-    console.log(`[mittigrid] give it to every device:  node agent.js --token <secret>   (kept in state/grid-secret)`);
+    console.log(`[mittigrid] your grid password: ${GRID_SECRET}`);
+    console.log(`[mittigrid] give it to every computer:  node agent.js --token <password>   (kept in state/grid-secret)`);
   }
   console.log(`[mittigrid] state: saved to state/coordinator-state.json — survives restarts`);
   console.log(`[mittigrid] discovery: beaconing on UDP ${DISCOVERY_UDP} — agents without --coord find this coordinator automatically`);
