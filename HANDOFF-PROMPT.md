@@ -68,6 +68,7 @@ Real limits — do not paper over these:
 - **Coordinator state is in-memory.** Restarting `node coordinator.js` loses all
   agents, jobs, shard maps and the last generated llama command.
 - **No automatic discovery.** Every agent needs an explicit `--coord` URL.
+- **Real LAN agents need the coordinator on all interfaces** (`server.listen(PORT)`, never `127.0.0.1`); loopback discovery on the same machine hides that.
 - **Phones thermal-throttle.** Fast for two minutes, roughly half speed by minute
   ten. Plugged in, cool, screen-off is the good citizen.
 
