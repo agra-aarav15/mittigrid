@@ -35,6 +35,17 @@ curl "http://localhost:7400/llama/command?model=gemma-3n-E2B-it-Q4_K_M.gguf"
 
 Model download, exact commands, and the honest speed table: [docs/REAL-MODELS.md](docs/REAL-MODELS.md).
 
+## What v0.9 adds — one job a day, by itself
+
+The grid had no reason to stay on: every job waited for a person to submit it. Now it runs one job a day on its own, and the dashboard shows what happened.
+
+- **A daily run at 09:00 local** (`MITTI_DAILY_HOUR` / `MITTI_DAILY_MINUTE` to change it). The coordinator asks whatever devices are awake for a fixed, small prime count, one part per awake computer (at most 8), then records what came back: how many computers took part, how many parts finished, how long it took, and which was fastest per part.
+- **It waits instead of wasting the day.** An empty grid is not a run: if no computer is awake at 09:00, the run stays owed and starts as soon as one joins. A coordinator that was off all morning still does the day's run when it starts.
+- **Once a day means once.** The last run's date is saved, so a restart cannot start a second run the same day. A run interrupted by a restart is resumed, not repeated — its parts go back to the queue.
+- **It cannot hang the grid.** The run has a deadline (3 minutes; `MITTI_DAILY_DEADLINE_MS` to change it, floor 1 minute). A part still missing at that point is recorded as one that did not come back, never as finished.
+- **You can see it:** the dashboard has an EVERY DAY, BY ITSELF table (last 7 runs), `GET /daily.json` has the raw record, and `POST /daily/run` (with the grid password) runs it now.
+- **Measured, not assumed** (this machine, one real agent): a hand-requested run finished 1 part on 1 computer in 3.8 s; with no request at all and the hour due, it started when the device joined and finished in 3.2 s; after a restart it showed 1 run, `due=false`, and did not start another; with the device killed mid-run and a 60 s deadline, it closed at 60.2 s as `partial` — *"0 of 1 part(s) finished in 60.2 s — 1 did not come back."* `npm test`: 82 tests / 82 pass / 0 fail.
+
 ## What v0.4 adds (honest)
 
 v0.4 kills the demo scripts and puts the real model front and center:
@@ -53,7 +64,7 @@ v0.1 is a proof of concept, not the vision. Here is exactly what works:
 
 - **One-command agent join** from any device on the network: `node agent.js --coord http://<pc-ip>:7400`
 - **Live in-browser dashboard** — agents, jobs, and stats, auto-refreshing, plain dark design
-- **Distributed CPU jobs proven across 2+ devices** — prime counting and word frequency, split into chunks and executed in parallel by whichever agents show up. Submit with `POST /job {"type":"primes","start":1,"end":1600000,"chunks":8}` and watch the jobs table (or `POST /job {"type":"wordcount","text":"...","chunks":4}`).
+- **Distributed CPU jobs proven across 2+ devices** — prime counting and word frequency, split into chunks and executed in parallel by whichever agents show up. Submit with `POST /job {"type":"primes","start":1,"end":1600000,"chunks":8} (or let the daily run do it: SEE `v0.9` below)` and watch the jobs table (or `POST /job {"type":"wordcount","text":"...","chunks":4}`).
 
 What v0.1 does **not** do: model inference, automatic device discovery, authentication, or persistence (coordinator state is in-memory). The agent sandbox is `node:vm` isolation, not a security boundary.
 

@@ -66,6 +66,7 @@ import { chatConfig, chatResultFromUpstream, validChatMessages, DEFAULT_CHAT_MOD
 import { TOKEN_HEADER, authError, newSecret, tokenFromHeaders } from './lib/auth.js';
 import { packState, unpackState } from './lib/persist.js';
 import { startBeacon, DISCOVERY_PORT } from './lib/discovery.js';
+import { dailyConfig, isDue, localDateStamp, dueLabel, chunksForDevices, summarizeRun } from './lib/daily.js';
 
 const PORT = Number(process.env.PORT) || 7400;
 const OFFLINE_MS = 15000; // agent is dimmed/offline when lastSeen is older than this
@@ -115,6 +116,9 @@ function saveState() {
       jobs: jobs.slice(-200), // a long history is heavy; the last 200 are the useful ones
       shards: [...shards.entries()],
       lastLlamaCommand,
+      // v0.9: without these a restart forgets that today already ran
+      dailyRuns,
+      dailyActive,
     });
     fs.writeFileSync(STATE_FILE + '.tmp', data);
     fs.renameSync(STATE_FILE + '.tmp', STATE_FILE);
@@ -135,6 +139,16 @@ const agents = new Map();
 const jobs = [];
 let jobSeq = 0;
 let batchSeq = 0;
+
+// ---- v0.9: the one job the grid runs by itself ----------------------------
+// A single small benchmark a day, split across whatever devices are awake. It
+// needs no person: the coordinator submits it, watches the batch settle, and
+// records what actually happened. An empty grid is not a run, so the day waits
+// for a device instead of burning itself. `dailyRuns` and the in-flight
+// `dailyActive` are both saved, so a restart neither loses nor repeats a run.
+const DAILY = dailyConfig(process.env);
+let dailyRuns = []; // newest last; finished runs only
+let dailyActive = null; // { date, batch, startedAt, deadlineAt, chunks }
 
 // ---- v0.2: model shard registry -----------------------------------------
 // agentId -> [startLayer, endLayer). Contiguous ranges, balanced across
@@ -227,6 +241,28 @@ function splitJob(body) {
   }
 
   return tasks.length ? { batch, tasks } : null;
+}
+
+// One path for every queued batch: the /job route and the daily run both use
+// it, so a scheduled run is split exactly like a submitted one.
+function queueBatch(body) {
+  const split = splitJob(body);
+  if (!split) return null;
+  for (const t of split.tasks) {
+    jobs.push({
+      id: 'j' + (++jobSeq),
+      batch: split.batch,
+      type: t.type,
+      payload: t.payload,
+      status: 'queued',
+      agent: null,
+      result: null,
+      error: null,
+      ms: null,
+    });
+  }
+  markDirty(); // v0.8: new work — save the history
+  return { batch: split.batch, tasks: split.tasks.length };
 }
 
 function publicJob(j) {
@@ -428,6 +464,13 @@ function rememberLlamaCommand(model, command, workers) {
   }
   for (const [id, range] of saved.shards) shards.set(id, range);
   if (saved.lastLlamaCommand) lastLlamaCommand = saved.lastLlamaCommand;
+  // v0.9: an interrupted run is resumed, not repeated — its parts came back to
+  // the queue above, so the run closes when they finish.
+  if (Array.isArray(saved.dailyRuns)) dailyRuns = saved.dailyRuns.slice(-30);
+  const da = saved.dailyActive;
+  if (da && typeof da === 'object' && typeof da.batch === 'string' && typeof da.date === 'string') {
+    dailyActive = da;
+  }
   // id counters continue past everything loaded — restored ids never collide
   for (const j of jobs) {
     const jn = Number(String(j.id).replace(/^[a-z]+/, ''));
@@ -552,6 +595,106 @@ async function doInference(input) {
   }
 }
 
+// ---- v0.9: daily run control -----------------------------------------------
+
+/** Devices that can take work right now: awake, not resting on low battery. */
+function awakeDevices() {
+  return [...agents.values()].filter((a) => isOnline(a) && !a.standby).length;
+}
+
+function batchJobs(batch) {
+  return jobs.filter((j) => j.batch === batch);
+}
+
+/** What the dashboard and /daily.json read — no timers, no side effects. */
+function dailyView() {
+  const lastRun = dailyRuns.length ? dailyRuns[dailyRuns.length - 1] : null;
+  const date = new Date();
+  const active = dailyActive ? batchJobs(dailyActive.batch) : [];
+  return {
+    hour: DAILY.hour,
+    minute: DAILY.minute,
+    at: dueLabel(DAILY),
+    today: localDateStamp(date),
+    due: isDue({ date, hour: DAILY.hour, minute: DAILY.minute, lastRunDate: lastRun ? lastRun.date : null }),
+    awake: awakeDevices(),
+    running: dailyActive
+      ? {
+          batch: dailyActive.batch,
+          since: dailyActive.startedAt,
+          chunks: active.length,
+          finished: active.filter((j) => j.status === 'done').length,
+        }
+      : null,
+    lastRun,
+    runs: dailyRuns.slice(-7),
+  };
+}
+
+/**
+ * Close the active run. A part still queued or running at the deadline is
+ * recorded as one that did not come back — never as finished.
+ */
+function finishDaily(reason) {
+  if (!dailyActive) return;
+  const tasks = batchJobs(dailyActive.batch).map((j) => ({
+    agent: j.agent,
+    ok: j.status === 'done' && !j.error,
+    ms: j.ms,
+    error: j.error,
+  }));
+  const run = summarizeRun({ date: dailyActive.date, startedAt: dailyActive.startedAt, endedAt: now(), tasks });
+  if (reason) run.note = reason;
+  dailyRuns.push(run);
+  dailyRuns = dailyRuns.slice(-30);
+  dailyActive = null;
+  markDirty();
+  console.log(`[daily] ${run.date}: ${run.line}`);
+}
+
+function startDailyRun(reason) {
+  const awake = awakeDevices();
+  if (!awake) return null;
+  const queued = queueBatch({
+    type: 'primes',
+    start: DAILY.start,
+    end: DAILY.end,
+    chunks: chunksForDevices(awake, DAILY.maxChunks),
+  });
+  if (!queued) return null;
+  dailyActive = {
+    date: localDateStamp(),
+    batch: queued.batch,
+    startedAt: now(),
+    deadlineAt: now() + DAILY.deadlineMs,
+    chunks: queued.tasks,
+  };
+  markDirty();
+  console.log(
+    `[daily] ${dailyActive.date}: ${reason} — ${queued.tasks} part(s) across ${awake} awake computer(s)`
+  );
+  return queued;
+}
+
+/**
+ * The scheduler. Called on the sweep timer, after every result, and once at
+ * boot: starts the day's run when it is owed, closes it when the batch settles.
+ */
+function dailyTick() {
+  if (dailyActive) {
+    const active = batchJobs(dailyActive.batch);
+    const pending = active.some((j) => j.status === 'queued' || j.status === 'running');
+    if (!pending) return finishDaily(null);
+    if (now() >= dailyActive.deadlineAt) return finishDaily('time ran out before every part came back');
+    return;
+  }
+  if (!awakeDevices()) return; // an empty grid is not a run: wait for a device
+  const date = new Date();
+  const lastRunDate = dailyRuns.length ? dailyRuns[dailyRuns.length - 1].date : null;
+  if (!isDue({ date, hour: DAILY.hour, minute: DAILY.minute, lastRunDate })) return;
+  startDailyRun("the day's run started");
+}
+
 function statusPayload() {
   const agentList = [...agents.entries()].map(([id, a]) => ({
     id,
@@ -581,6 +724,8 @@ function statusPayload() {
     lastLlamaCommand: lastLlamaCommand
       ? { model: lastLlamaCommand.model, command: lastLlamaCommand.command, at: lastLlamaCommand.at }
       : null,
+    // v0.9: the daily run — what is owed, what is going, what happened
+    daily: dailyView(),
   };
 }
 
@@ -646,6 +791,24 @@ function dashboardHTML() {
   const plainJobStatus = (s) => s === 'done' ? 'finished' : s === 'running' ? 'working' : s === 'queued' ? 'waiting' : 'failed';
   const statusCls = (s) => (s === 'done' ? 's-ok' : s === 'running' ? 's-run' : s === 'queued' ? 'mut' : 's-err');
   const fmtMs = (ms) => ms == null ? '—' : ms >= 1000 ? (ms / 1000).toFixed(1) + ' s' : ms + ' ms';
+
+  // v0.9: the daily run, in the same plain words as the rest of the page.
+  const dv = st.daily;
+  const dailyNote = dv.running
+    ? `today's run is going: ${dv.running.finished} of ${dv.running.chunks} part(s) back so far`
+    : dv.lastRun && dv.lastRun.date === dv.today
+      ? `today's run is done — ${esc(dv.lastRun.line)}`
+      : dv.awake
+        ? `the next run starts by itself at <b>${esc(dv.at)}</b> &middot; to do it now: <b>POST /daily/run</b>`
+        : `the next run is due at <b>${esc(dv.at)}</b> and waits for a computer to wake up — an empty grid is not a run`;
+  const dailyRows = (dv.runs || []).slice().reverse().map((r) => `      <tr>
+        <td>${esc(r.date)}</td>
+        <td class="num">${r.deviceCount}</td>
+        <td class="num">${r.ok}/${r.chunks}</td>
+        <td class="num">${fmtMs(r.wallMs)}</td>
+        <td class="mut">${esc(r.line)}${r.note ? ' (' + esc(r.note) + ')' : ''}</td>
+      </tr>`).join('\n') || `      <tr><td colspan="5" class="dim">no run yet — the first one starts at ${esc(dv.at)} by itself</td></tr>`;
+
   const jobRows = st.jobs.map((j) => `      <tr>
         <td>${esc(j.id)}</td>
         <td>${esc(plainJobType(j.type))}</td>
@@ -772,6 +935,14 @@ ${agentRows}
     <thead><tr><th>job</th><th>what it does</th><th>status</th><th>computer</th><th class="num">time</th></tr></thead>
     <tbody>
 ${jobRows}
+    </tbody>
+  </table>
+  <h2>EVERY DAY, BY ITSELF</h2>
+  <p class="stats">${dailyNote}</p>
+  <table>
+    <thead><tr><th>day</th><th class="num">computers</th><th class="num">parts</th><th class="num">took</th><th>what happened</th></tr></thead>
+    <tbody>
+${dailyRows}
     </tbody>
   </table>
   <h2>RUN A BIG MODEL</h2>
@@ -906,7 +1077,7 @@ ${helperAddrNote}
     <p class="stats">programmers: run a test trip with <b>POST /model/infer</b> {"input":[8 numbers]} &middot; raw data: <a href="/status.json">/status.json</a> &middot; add computers with <b>node agent.js --token &lt;password&gt;</b></p>
   </details>
   <footer>
-    <div>MittiGrid v0.8.0 &middot; this page refreshes every 3 seconds &middot; <a href="/chat">chat</a></div>
+    <div>MittiGrid v0.9.0 &middot; this page refreshes every 3 seconds &middot; <a href="/chat">chat</a></div>
     <div>MittiGrid &middot; free &amp; open source &middot; pool every device you own</div>
   </footer>
 </div>
@@ -1305,6 +1476,7 @@ const server = http.createServer(async (req, res) => {
         if (body.ok) a.jobsDone++;
       }
       markDirty(); // v0.8: job finished — save the history
+      dailyTick(); // v0.9: this may have been the last part of the day's run
       return sendJSON(res, { ok: true });
     }
 
@@ -1312,24 +1484,31 @@ const server = http.createServer(async (req, res) => {
       if (requireAuth(req, res)) return;
       const body = parseJSON(await readBody(req));
       if (!body) return sendJSON(res, { ok: false, error: 'invalid json' }, 400);
-      const split = splitJob(body);
-      if (!split) return sendJSON(res, { ok: false, error: 'unknown job type or empty work' }, 400);
-      for (const t of split.tasks) {
-        jobs.push({
-          id: 'j' + (++jobSeq),
-          batch: split.batch,
-          type: t.type,
-          payload: t.payload,
-          status: 'queued',
-          agent: null,
-          result: null,
-          error: null,
-          ms: null,
-        });
+      const queued = queueBatch(body);
+      if (!queued) return sendJSON(res, { ok: false, error: 'unknown job type or empty work' }, 400);
+      console.log(`[job] batch ${queued.batch}: ${queued.tasks} ${body.type} task(s) queued`);
+      return sendJSON(res, { ok: true, batch: queued.batch, tasks: queued.tasks });
+    }
+
+    // ---- v0.9 daily run routes ----
+    // GET is read-only like the rest of the dashboard data; asking for a run by
+    // hand spends compute, so it needs the grid password.
+
+    if (req.method === 'GET' && path === '/daily.json') {
+      return sendJSON(res, dailyView());
+    }
+
+    if (req.method === 'POST' && path === '/daily/run') {
+      if (requireAuth(req, res)) return;
+      if (dailyActive) {
+        return sendJSON(res, { ok: false, error: 'the daily run is already going', ...dailyView() }, 409);
       }
-      console.log(`[job] batch ${split.batch}: ${split.tasks.length} ${body.type} task(s) queued`);
-      markDirty(); // v0.8: new work — save the history
-      return sendJSON(res, { ok: true, batch: split.batch, tasks: split.tasks.length });
+      if (!awakeDevices()) {
+        return sendJSON(res, { ok: false, error: 'no computer is awake — start node agent.js on one first' }, 409);
+      }
+      const queued = startDailyRun('run now (asked for by hand)');
+      if (!queued) return sendJSON(res, { ok: false, error: 'could not queue the run' }, 500);
+      return sendJSON(res, { ok: true, batch: queued.batch, tasks: queued.tasks });
     }
 
     // ---- v0.2 model routes ----
@@ -1494,13 +1673,17 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`[mittigrid] v0.8.0 coordinator listening on http://localhost:${PORT}`);
+  console.log(`[mittigrid] v0.9.0 coordinator listening on http://localhost:${PORT}`);
   console.log(`[mittigrid] password: on (${SECRET_SOURCE}) — add computers with --token; the dashboard stays open on your LAN`);
   if (SECRET_SOURCE.startsWith('new')) {
     console.log(`[mittigrid] your grid password: ${GRID_SECRET}`);
     console.log(`[mittigrid] give it to every computer:  node agent.js --token <password>   (kept in state/grid-secret)`);
   }
   console.log(`[mittigrid] state: saved to state/coordinator-state.json — survives restarts`);
+  console.log(
+    `[mittigrid] daily run: ${dueLabel(DAILY)} every day by itself (MITTI_DAILY_HOUR / MITTI_DAILY_MINUTE to change it) — ` +
+      `GET /daily.json to read it`
+  );
   console.log(`[mittigrid] discovery: beaconing on UDP ${DISCOVERY_UDP} — agents without --coord find this coordinator automatically`);
   console.log(`[mittigrid] dashboard: http://localhost:${PORT}/  |  chat: http://localhost:${PORT}/chat  |  status: http://localhost:${PORT}/status.json`);
   console.log(`[mittigrid] model: ${MODEL_LAYERS} layers, sharded across agents — POST /model/infer to run a pass`);
@@ -1511,7 +1694,10 @@ server.listen(PORT, () => {
 // Periodic rebalance: drops shard entries for agents whose heartbeats went
 // stale (a "leave"), redistributes layers, and picks up any rebalance that
 // was skipped while an inference pass was in flight.
-setInterval(() => rebalance('sweep'), SWEEP_MS);
+setInterval(() => {
+  rebalance('sweep');
+  dailyTick(); // v0.9: the day's run starts and closes on this timer
+}, SWEEP_MS);
 
 // v0.8: flush state a couple of seconds after anything changed, and once
 // more on Ctrl+C. The file is tiny; the write is tmp+rename (crash-safe).
