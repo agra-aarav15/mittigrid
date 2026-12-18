@@ -6,6 +6,15 @@ MittiGrid pools the idle compute of every device on your network into one grid. 
 
 Every home already has a datacenter hiding in plain sight: processors sitting idle most of the day in devices you already own. MittiGrid's goal is simple to say and hard to do: **every device connected to one network — your LAN, or a Tailscale mesh — connects and pools its resources, so small devices together run large jobs.** No cloud bill, no e-waste, no rentals. Your hardware, your network, your data, your rules.
 
+## Start it in one command
+
+Two ways, no build step and no dependencies (Node 20 or newer, nothing to install):
+
+- **No git:** download `mittigrid-v0.1.0-poc.zip` from the [v0.1.0 release](https://github.com/agra-aarav15/mittigrid/releases/tag/v0.1.0), unzip, then `node coordinator.js`.
+- **With git:** `git clone https://github.com/agra-aarav15/mittigrid && cd mittigrid && node coordinator.js`.
+
+The coordinator prints the dashboard address and the grid password, and serves http://localhost:7400. Everything below builds on that one command.
+
 ## Quickstart — the real thing, end to end
 
 ```
